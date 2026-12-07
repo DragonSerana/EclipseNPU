@@ -158,10 +158,11 @@ DMA        LOAD / STORE                  32 B/拍
     clk_ddr和 clk_npu是不一样的，clk_ddr一个沿 是2个byte,一个 cycle是 4byte,然后 clk_npu侧 ，一拍 可以 收 32byte,对应 两次 突发
 
 # 突发
-    这个 突发，只是个 传输 单位，打包方式，不是 速率，所以 和 clk没有任何关系，这里 突发 默认 是 16byte,如果 一个 周期 穿 32 byte数据，那就是 两次突发，如果 一个周期 48byte个 数据， 那就是 三次 突发
+    这个突发，只是个传输基本单位，打包方式，不是速率，所以和clk没有任何关系，这里突发默认是16byte,如果一个周期传32 byte数据，那就是两次突发，如果 一个周期 48byte个 数据， 那就是三次突发
 
     DDR获取 地址  基本 单位 就是 突发，比如 0x0e开始的 16byte数据，要 拿到 突发 0,和 突发 1 的 数据，然后  拼起来
-    BL（ Burst Length）8，16-bit 总线 burst_bytes = BL × DDR数据总线位宽 / 8
+    BL（Burst Length）8，这个BL8其实就是读几次，16-bit 总线 burst_bytes = BL × DDR数据总线位宽 / 8
+    总线位宽是16,所以一个DDR_cycle理论能读取2Byte数据，通过某种硬件实现，实现 BL8,也就是传输 8次的 效果
 
     DMA_BURST_BYTES     = 16 字节   ← 来自【内存接口】
                                    x16 引脚 × BL8 = 16 字节，内存读取最小单位
