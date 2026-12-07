@@ -5,6 +5,7 @@
 > 与 cmodel 的关系：RTL 存在后，cmodel = 合同/golden，RTL = 实现。方向与 NVDLA 相反——NVDLA 的 RTL 是产品、cmodel 是功能参照，我们是 cmodel 为产品、RTL 去复刻它。所以 RTL 不能反过来修正 cmodel 的数值，只能暴露 cmodel 结构上缺了什么（§2）。
 > 2026-09 调整：单元顺序改为先存储系统、后算术阵列；done 标准从"与 cmodel 一致"改为"cycle 能手算、波形与手算一致"；新增歧义清单（§5）作为每层固定产出；bit-exact 加法器降为可选单元 R6；插入点从"H3.3 之前"改为"与 H3.3 并行"，不设 gate。
 > 2026-10 补充：**R2 完成**（结论见 `docs/notes/design/rtl-r2.md`，已回填 isa.md / ops-audit §4.2 / roadmap v0.8）。新增 **§5.1 已知盲区**——记"我们没建模"的东西（互连 NoC、DRAM 局部性、功耗降频、多发射…），与歧义清单同级、同为交付物。**理由**：cmodel 对没建模的物理不会报错，只会沉默地算快；危险的不是有盲区，是以为没有盲区。
+> 2026-12 决断：**R3.1 完成，R3.2/R3.3 挂起，支线预算清零，回主线 H3.3**（理由与重启触发条件见 §4 R3；roadmap v0.9 已同步）。**目的**：把"未完成感"变成"已决断"，并防止支线在"往物理层钻"上无限漂移——BL8 / 双沿 / 两侧时钟比这类颗粒级细节是教科书知识，对目标岗位边际收益≈0，且已被 cmodel 的常量吸收，模型里不存在。**支线的收益已经兑现**：R1 给了 valid/ready 的肌肉记忆，R2 给了三条直接回填主线的结论（布局由编译器定 / 存储是几块专用 buffer / 先 padding），R3.1 给了"固定开销实测 7 拍、模型写 16 拍"。
 
 ## 1. 目标与非目标
 
@@ -79,6 +80,12 @@
   done：bank 冲突 stall 在波形里可见并与手算对上；能回答"bank 数/读端口数怎么决定 `N_tile`"——即用端口预算重新推一遍 ops-audit §4.2 那个"400KB < 512KB"的账。
 - **R3：DMA 引擎 + descriptor 取指**。descriptor 从 DDR 的命令队列取。
   done：LOAD/STORE 与 cmodel 逐 bit 一致；突发/对齐/固定开销模型验证或修正；**取指本身的拍数被记录下来**——cmodel 完全没有这一项（host 直接 `push`），这是 §3 第二类差异的第一笔。
+  > **R3.1 ✅ 2026-10 完成**（`rtl/dma/dma.sv` + `rtl/tb/dma/tb_dma.cpp`，lint 干净、四案例全过；结论在 `docs/notes/design/rtl-r3.md` §6.1）：
+  > ① 突发数与 `ceil` 公式**误差 0**（256 / 256 / 60 / 132）；② 搬运拍数 = `ceil(总bursts/2)`**误差 0**——"一拍内允许跨行"就不需要行间气泡（禁止跨行会在不对齐案例上慢 9%）；③ **`DMA_FIXED_OVERHEAD=16` 高估了 9 拍**，RTL 实测固定开销 = `3 + DDR_LATENCY`（延迟 4 → 7 拍），**且与描述符形状无关**。
+  >
+  > **R3.2 / R3.3 挂起（2026-12 决断）**。理由不是"太难"，是**没有对接对象**：取指拍数要回填 cycle 模型，而 cmodel 现在是"`SYNC` 返回 0、指令由 host `push`、`computeCycles` 逐条累加"——**取指这一项在模型里没有位置**，加进去要连带改模拟器演进线（§3 第二类差异、roadmap"模拟器演进"）。先做等于测一个没处放的数。
+  >
+  > **重启触发条件（满足任一条再开）**：① 模拟器演进线 v0.3（事件驱动 + 资源时间线）开工，届时"发射成本"成为真实记账项；② H3.5/H4 的 cycle 报告里 `DMA_FIXED_OVERHEAD` 的 7 vs 16 差 9 拍被证明会影响某个结论；③ 要做 R4 顶层，需要 `dma` 接 `bank_xbar` 的真实集成（那时 R3.2 顺手做）。
 - **R4：16×16 MAC 阵列 + 顶层跑通 H1 指令流**（output-stationary）。范围写死：
   - 含 `transB`（attention 的 `Q@K^T`，v0.2 已冻结 `MatmulParam` 的 transA/transB）、含 `accumulate=1`（跨 K 块，dst 是 fp16，要读改写）、含 M/N/K 不是 16 的倍数时的尾块处理；
   - 覆盖的 opcode 只有 H1 子集（MATMUL / DMA_LOAD / DMA_STORE / SYNC）。编译器还会发 REDUCE、ACT、ELEMENTWISE 变体，那些不在 R4 范围——"编译器指令流免费获得 RTL 验证"这句话到此为止并不完全成立。
