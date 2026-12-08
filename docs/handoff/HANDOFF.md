@@ -17,17 +17,15 @@
 - 用户反复强调过的原话：「你和我说目标是什么，然后我实现，你在看问题」。
 - 结论要**回填文档**（spec / plan / notes），这是本项目的一等制度。
 
-## 2. 验证过的基线（2026-12-07 实跑，全绿）
+## 2. 验证过的基线（2026-12-08 实跑，全绿）
 
 | 命令 | 结果 |
 | --- | --- |
-| `ninja -C build check-eclipse` | **21/21 PASS**（lit） |
-| `ninja -C build check-golden` | `total = 11536`，max rel err `6.1e-4`（容差 1e-2），no hazards，**PASS** |
-| `ninja -C build check-accuracy` | **ALL PASS**（28 个 e2e 用例） |
+| `ninja -C build check-eclipse` | **23/23 PASS**（lit） |
+| `ninja -C build check-golden` | `total = 11536`，max rel err `6.1e-4`（容差 1e-2），no hazards；外加 argmax golden（值逐位、索引零错）；**PASS** |
+| `ninja -C build check-accuracy` | **ALL PASS**（29 个 e2e 用例，含 argmax） |
 
 **改动文档后先跑这三条**，别把基线弄脏。`11536` 是 H1 的历史基线，**必须永远可复现**。
-
-git：工作区有未提交的文档改动（`roadmap.md` → v0.9、`rtl-plan.md` → R3 挂起）。
 
 ## 3. 主线位置
 
@@ -37,12 +35,19 @@ git：工作区有未提交的文档改动（`roadmap.md` → v0.9、`rtl-plan.m
 
 | 算子 | 状态 |
 | --- | --- |
-| matmul（含 `transA/transB`） | ✅ 三维 tiling 暂只保 **K+N 两维**，M 固定 128（M 分块挪到 H3.5） |
+| matmul | ⚠️ **只做了 K 分块**（tileK=16 + accumulate 接力、dst 驻 SRAM）。N/M 分块、lhs 跨 N-tile 驻留、linalg 侧转置、DDR 静态布局、K 不整除会崩——五条欠账见 `h3-plan §5` |
 | reduce（max / sum / square_sum） | ✅ |
-| **argmax** | ❌ **← 下一步** |
-| attention | ❌ 之后再做 |
+| argmax | ✅ 双输出（值 + i32 索引）、linalg 认 cmp/select 形状、golden + 编译器两版对拍 |
+| **attention** | ❌ **← 下一步** |
 
-## 4. 下一步任务：argmax
+## 4. 下一步任务：attention
+
+attention = 7 个既有算子的链（`QK^T` → 行 max → 广播减 → EXP → 行和 → 广播除 → PV），
+不引入新指令。四步：①容差与 shape 写进 `accuracy.md`（单头 seq=128、d=64、scale 折进 Q）；
+②手写 golden `attention.easm` 对拍 torch 定误差；③linalg 7-op 链编译（现有 pattern 够，
+但 `QK^T` 的转置要在 linalg 侧解决）；④接进 `accuracy_check`（三输入 + torch 参考 + 两处 dump）。
+
+### 以下是 argmax 的旧计划（✅ 已完成，留档）
 
 ### 已经有的（不用写）
 

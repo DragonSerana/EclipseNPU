@@ -66,8 +66,17 @@ done：每层的标准是"cycle 能手算 + 波形与手算一致 + 歧义清单
 
 ### H3.3 三个算子（2.5–3.5 周，H3 最重的部分）
 
-1. MatmulLowering 三维 tiling（约 300–500 行）：M×K×N 循环嵌套，K 块之间用 accumulate 接力，N 块的 dst tile 互相独立，lhs 跨 N-tile 驻留（lhs 只 load 一次，这是第一个真正的优化）。验收：down_proj 全形状跑通并对拍 torch；
-2. argmax（约 1 周）：REDUCE_ARGMAX 的 cmodel + lm_head 的 N 分块 + logits 落 DDR 逐行整块 REDUCE 的 pattern（不流式合并，见 §3 第 4 条）；手写 golden 版 + 编译器版，两版都对拍；
+1. MatmulLowering tiling：**目前实际只做了 K 一维**（2026-12 核对 `MatmulLowering.cpp`）——
+   K 按 `tileK=16` 分块、首块 `acc=false` 其余 `acc=true` 接力、dst tile 驻留 SRAM 最后一次 store。
+   计划里的另外两维都没落地：**N 不分块**（`rhs` tile 就是整 N、`dst` 整块 `[M,N]` 驻 SRAM，
+   N>2048 就超 512KB，up/gate 的 N=4864 过不去）、**M 不分块**、**lhs 跨 N-tile 驻留无从谈起**
+   （没有 N 循环）。`transA/transB` 只在 `eclipse.matmul`/emit/cmodel 层，conversion 只认
+   `linalg::MatmulOp`。验收（down_proj 全形状跑通并对拍 torch）未做，且被 DDR ABI 挡住。
+   差量清单见 §5 第 1–5 条。
+2. argmax：**✅ 已完成（2026-12）**——cmodel 的 ARGMAX 分支、linalg 双输出 generic 认成
+   `kind=argmax`、i32 索引走独立 SRAM + DMA_STORE，手写 golden（`tests/golden/argmax.easm`）
+   与编译器版都对拍、值逐位一致索引零错，两版 cycle 相同（6192）。**未做**：lm_head 的 N 分块
+   （那是 matmul 的 N tiling，见 §5 第 1 条）、logits 落 DDR 再整块 REDUCE 的完整 pattern；
 3. attention（约 1.5 周）：组合 pattern（QK^T → 按行求 max → 广播减 → EXP → 按行求和 → 倒数 → 广播乘 → PV）+ KV cache 静态地址 DMA；手写 golden 版；对拍容差开工时写进文档；
 4. 每个算子：两版都过 hazard 检查器 + cycle 报告 + 编译器版 ≥ 手写版的 90%（同样调度下应该接近 100%，留 10% 是给调度差异的余量）。
 
@@ -99,7 +108,12 @@ cycle-report-h3（分算子的 MAC/DMA 利用率）、ops-audit 定稿、CI 绿�
 
 ## 5. 记到 H3.5 门口的事
 
-16×16 阵列波形量化问题：H3 的测试 shape 都很友好（M=128）不会暴露，但 decode 一进来主力算子就是 M=1 的 GEMV，会浪费 15/16 的 lane。H3.5 开工时要决定：cycle 模型改成 ceil(M/16)×ceil(N/16)（历史基线数字两边一起改）还是先只写文档。
+1. **matmul 的 N 分块**：现在 `rhs` tile 是整 N、`dst` 是整块 `[M,N]` 驻 SRAM。N=896（down_proj）占 224KB 放得下，N=4864（up/gate）要 1.24MB，超 512KB。H3.5 之前必须加 N 循环，有了它才谈得上"lhs 跨 N-tile 驻留"（同一个 lhs tile 被 N 个 tile 共用、只 load 一次）。
+2. **DDR 静态布局**：`EclipseAllocate` 给每个函数参数、每块输出固定加 `0x10000`（64KB），不看实际大小；`eclipse-run` 写输入也按同样步长。超过 64KB 的 tensor 会互相覆盖——down_proj 的 B 是 8.7MB，现在根本跑不了。H2 的"固定三参数 ABI 先写死"到这里到期。
+3. **M 分块**：M 固定，decode 的 M=1 也按整块发，和下面第 6 条的 wave quantization 是同一笔账。
+4. **linalg 侧的转置**：`transA/transB` 只在 `eclipse.matmul`/emit/cmodel 有，conversion 只注册了 `linalg::MatmulOp`。attention 的 `QK^T` 要么在 linalg 先插 `linalg.transpose`，要么补一个认转置形式的 pattern。
+5. **K 不整除 16 会崩**：`MatmulLowering` 里是 `llvm_unreachable`，不是诊断。现有 shape（896/4864/64/128）都能整除 16，所以没炸过。
+6. 16×16 阵列波形量化问题：H3 的测试 shape 都很友好（M=128）不会暴露，但 decode 一进来主力算子就是 M=1 的 GEMV，会浪费 15/16 的 lane。H3.5 开工时要决定：cycle 模型改成 ceil(M/16)×ceil(N/16)（历史基线数字两边一起改）还是先只写文档。
 
 ## 6. isa添加
 ELEMENTWISE_SUB / MUL / DIV	 已完成
