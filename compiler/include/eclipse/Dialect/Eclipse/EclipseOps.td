@@ -24,6 +24,17 @@ def Eclipse_DDRMemRef : ConfinedType<
     [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 1">],
     "2D f16 memref in DDR", "::mlir::MemRefType">;
 
+// DMA 搬的是字节，不区分元素语义：ARGMAX 的 i32 索引数组也要能过 DMA
+def Eclipse_SRAMTransferMemRef : ConfinedType<
+    MemRefRankOf<[AnyTypeOf<[F16, I32]>], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 0">],
+    "2D f16/i32 memref in SRAM", "::mlir::MemRefType">;
+
+def Eclipse_DDRTransferMemRef : ConfinedType<
+    MemRefRankOf<[AnyTypeOf<[F16, I32]>], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 1">],
+    "2D f16/i32 memref in DDR", "::mlir::MemRefType">;
+
 def Eclipse_ActKind_RELU : I32EnumAttrCase<"RELU", 0, "relu">;
 def Eclipse_ActKind_EXP : I32EnumAttrCase<"EXP", 1, "exp">;
 def Eclipse_ActKind_RSQRT : I32EnumAttrCase<"RSQRT", 2, "rsqrt">;
@@ -45,8 +56,8 @@ def Eclipse_DmaLoadOp : Eclipse_Op<"dma_load"> {
   }];
 
   let arguments = (ins
-    Eclipse_DDRMemRef:$src,
-    Eclipse_SRAMMemRef:$dst
+    Eclipse_DDRTransferMemRef:$src,
+    Eclipse_SRAMTransferMemRef:$dst
   );
 
   let results = (outs);
@@ -67,8 +78,8 @@ def Eclipse_DmaStoreOp : Eclipse_Op<"dma_store"> {
   }];
 
   let arguments = (ins
-    Eclipse_SRAMMemRef:$src,
-    Eclipse_DDRMemRef:$dst
+    Eclipse_SRAMTransferMemRef:$src,
+    Eclipse_DDRTransferMemRef:$dst
   );
 
   let results = (outs);

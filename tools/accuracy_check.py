@@ -59,6 +59,9 @@ CASES = [
     {"name": "reduce_sum_128",        "M": 128, "N": 1, "K": 128, "op": "reduce", "reduce": "sum",        "bias": False, "relu": False},
     {"name": "reduce_square_sum_128", "M": 128, "N": 1, "K": 128, "op": "reduce", "reduce": "square_sum", "bias": False, "relu": False},
     {"name": "reduce_max_128",        "M": 128, "N": 1, "K": 128, "op": "reduce", "reduce": "max",        "bias": False, "relu": False},
+    # argmax：双输出（值 f16 + 索引 u32）。K=512 而不是 128，让行内索引跨过 255，
+    # 顺便验证 u32 索引不是单字节/单行截断。
+    {"name": "reduce_argmax_128",     "M": 128, "N": 1, "K": 512, "op": "reduce", "reduce": "argmax",     "bias": False, "relu": False},
 ]
 
 
@@ -110,8 +113,23 @@ def compile_mlir(mlir, easm, layout):
         raise RuntimeError(f"compile failed: {r.stderr}")
 
 
-def run_sim(easm, out_raw, inputs):
+def parse_stores(easm):
+    """按程序顺序返回每条 DMA_STORE 的 (ddr 地址, 字节数)；cols 以 2 字节为单位。"""
+    stores = []
+    with open(easm) as f:
+        for line in f:
+            if not line.startswith("DMA_STORE"):
+                continue
+            fields = dict(t.split("=", 1) for t in line.split() if "=" in t)
+            stores.append((int(fields["ddr"], 16),
+                           int(fields["rows"]) * int(fields["cols"]) * 2))
+    return stores
+
+
+def run_sim(easm, out_raw, inputs, dumps=()):
     cmd = [ERUN, easm, out_raw] + inputs
+    for addr, size, path in dumps:
+        cmd += ["--dump", f"0x{addr:x}:{size}:{path}"]
     r = run(cmd)
     if r.returncode != 0:
         raise RuntimeError(f"eclipse-run failed: {r.stderr}")
@@ -150,6 +168,8 @@ def check_verify(case, out_raw, data_dir):
         cmd += ["--bias", os.path.join(data_dir, "bias.raw")]
     if case["relu"]:
         cmd.append("--relu")
+    if case.get("reduce") == "argmax":
+        cmd += ["--idx", os.path.join(data_dir, "idx.raw")]
     r = run(cmd)
     return r.returncode == 0, parse_metrics(r.stdout.strip())
 
@@ -186,8 +206,16 @@ def main():
                 inputs.append(os.path.join(data_dir, "b.raw"))
             if case["bias"]:
                 inputs.append(os.path.join(data_dir, "bias.raw"))
-            cycle = run_sim(easm, out_raw, inputs)
-            ok_num, metrics = check_verify(case, out_raw, data_dir)
+            dumps = []
+            if case.get("reduce") == "argmax":
+                # 值先写、索引后写；两条 store 的地址/长度从 .easm 里读，避免写死
+                val, idx = parse_stores(easm)
+                dumps = [(val[0], val[1], os.path.join(data_dir, "val.raw")),
+                         (idx[0], idx[1], os.path.join(data_dir, "idx.raw"))]
+            cycle = run_sim(easm, out_raw, inputs, dumps)
+            # argmax 的对拍输入是值 dump（--dump 时不再写 out.raw）
+            c_raw = dumps[0][2] if dumps else out_raw
+            ok_num, metrics = check_verify(case, c_raw, data_dir)
             ok_haz, _ = check_hazard(easm)
             ok = ok_num and ok_haz
             all_ok = all_ok and ok
@@ -197,6 +225,8 @@ def main():
             else:
                 cos_s = f"{float(metrics['cosine']):.6f}"
                 metric_s = f"{float(metrics['err']):.3e}"
+                if "idx_bad" in metrics:
+                    metric_s += f" idx={metrics['idx_bad']}"
             print(f"{name:<20} {cos_s:>9} {metric_s:>12} {str(cycle):>7} "
                   f"{'ok' if ok_haz else 'HZ!':>6}  {'PASS' if ok else 'FAIL'}")
         except Exception as e:

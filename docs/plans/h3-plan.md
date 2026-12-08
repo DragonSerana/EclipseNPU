@@ -109,7 +109,10 @@ ELEMENTWISE 加 rhs 读模式	已完成（EwiseParam 加 cols/rhsBlk/rhsStride�
 REDUCE{kind}	设计已冻结（2026-09 定）：无 axis 字段（归约方向由 cols 决定，rows=1 即全量）；
 	kind={MAX,SUM,SQUARE_SUM,ARGMAX}；ARGMAX 双输出（值 fp16 + 索引 u32，索引必须是 u32
 	因为 151936 > 65535）；行内固定二叉归约 + 指令内 fp32 累加器；列规约不支持
-	（无驱动算子，两条绕法见 docs/spec/isa.md 文末）。实现待 H3.2
+	（无驱动算子，两条绕法见 docs/spec/isa.md 文末）。
+	实现已完成（2026-12）：cmodel（ARGMAX 分支 + 64 元素/拍）与编译器（linalg 双输出
+	generic 认成 kind=argmax、idx 走 i32 SRAM + DMA_STORE）都通了；手写 golden
+	tests/golden/argmax.easm 与编译器版都对拍 numpy，值逐位一致、索引零错。
 DDR 扩 2GB	已完成（DDR_SIZE=0x80000000，基址 0x80000000→0x40000000 避开 uint32 回绕）
 
 ## 7. 超越函数策略（EXP/RSQRT/SILU）：合同定精度，实现分三步

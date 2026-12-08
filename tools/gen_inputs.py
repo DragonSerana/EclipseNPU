@@ -62,7 +62,7 @@ def parse_args():
     )
     ap.add_argument(
         "--reduce",
-        choices=["sum", "square_sum", "max"],
+        choices=["sum", "square_sum", "max", "argmax"],
         default=None,
         help="REDUCE 模式：只生成单输入 a.raw[M,K]（沿 K 归约，输出 [M,1]）",
     )

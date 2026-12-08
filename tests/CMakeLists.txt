@@ -18,6 +18,7 @@ add_custom_target(check-golden
   COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/golden/matmul_check.py
   COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/hazard_check.py
           ${CMAKE_CURRENT_SOURCE_DIR}/golden/golden.easm
+  COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/golden/argmax_check.py
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/golden
   DEPENDS matmul_golden
   USES_TERMINAL

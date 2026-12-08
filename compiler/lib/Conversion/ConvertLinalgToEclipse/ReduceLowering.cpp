@@ -19,8 +19,10 @@ namespace {
 
 /// 把 src/dst 的 DDR 视图各搬一块进 SRAM，跑一条带 kind 的 REDUCE，再搬回。
 /// replacement 是原 op 结果的替代值（具名 op 有结果；generic 归约后一般没有）。
+/// idx 只有 argmax 用：它在 SRAM 里由 REDUCE 直接写，不经过 DDR->SRAM 的搬运。
 LogicalResult lowerReduce(Operation *op, PatternRewriter &rewriter, Value src,
-                          Value dst, ReduceKind kind, Value replacement) {
+                          Value dst, ReduceKind kind, Value replacement,
+                          Value idx = Value()) {
   Location loc = op->getLoc();
 
   Value srcDDR = toDDR(rewriter, loc, src);
@@ -36,14 +38,28 @@ LogicalResult lowerReduce(Operation *op, PatternRewriter &rewriter, Value src,
   Value srcSram = memref::AllocOp::create(rewriter, loc, srcTileType);
   Value dstSram = memref::AllocOp::create(rewriter, loc, dstTileType);
 
+  Value idxSram;
+  Value idxDDR;
+  if (idx) {
+    auto idxType = mlir::cast<MemRefType>(idx.getType());
+    auto idxTileType =
+        MemRefType::get(idxType.getShape(), idxType.getElementType());
+    idxSram = memref::AllocOp::create(rewriter, loc, idxTileType);
+    idxDDR = toDDR(rewriter, loc, idx);
+  }
+
   DmaLoadOp::create(rewriter, loc, srcDDR, srcSram);
   SyncOp::create(rewriter, loc);
 
   auto kindAttr = ReduceKindAttr::get(rewriter.getContext(), kind);
-  ReduceOp::create(rewriter, loc, srcSram, dstSram, Value(), kindAttr);
+  ReduceOp::create(rewriter, loc, srcSram, dstSram, idxSram, kindAttr);
 
   SyncOp::create(rewriter, loc);
   DmaStoreOp::create(rewriter, loc, dstSram, dstDDR);
+  if (idx) {
+    DmaStoreOp::create(rewriter, loc, idxSram, idxDDR);
+    memref::DeallocOp::create(rewriter, loc, idxSram);
+  }
 
   memref::DeallocOp::create(rewriter, loc, dstSram);
   memref::DeallocOp::create(rewriter, loc, srcSram);
@@ -86,6 +102,59 @@ std::optional<ReduceKind> matchReduceBody(Block *body, Value in, Value out) {
   return std::nullopt;
 }
 
+/// argmax 在 linalg 里没有标准 op，只能从 combiner body 的形状认。约定写法：
+///   ^bb0(%in, %val, %idx):
+///     %pos = linalg.index 1 : index          (归约维)
+///     %gt  = cmpf ogt, %in, %val
+///     yield select(%gt, %in, %val), select(%gt, index_cast(%pos), %idx)
+/// 值和索引共用同一个比较条件，所以"谁赢"是同一个决定。
+bool isReductionIndex(Value v) {
+  auto cast = v.getDefiningOp<arith::IndexCastOp>();
+  if (!cast)
+    return false;
+  auto indexOp = cast.getIn().getDefiningOp<linalg::IndexOp>();
+  return indexOp && indexOp.getDim() == 1;
+}
+
+bool matchArgmaxBody(Block *body, Value &in, Value &val, Value &idx) {
+  if (body->getNumArguments() != 3)
+    return false;
+  in = body->getArgument(0);
+  val = body->getArgument(1);
+  idx = body->getArgument(2);
+
+  auto yield = dyn_cast<linalg::YieldOp>(body->getTerminator());
+  if (!yield || yield->getNumOperands() != 2)
+    return false;
+
+  auto selVal = yield.getOperand(0).getDefiningOp<arith::SelectOp>();
+  auto selIdx = yield.getOperand(1).getDefiningOp<arith::SelectOp>();
+  if (!selVal || !selIdx || selVal.getCondition() != selIdx.getCondition())
+    return false;
+
+  auto cmp = selVal.getCondition().getDefiningOp<arith::CmpFOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpFPredicate::OGT)
+    return false;
+
+  // cmpf 的操作数要么是 (in, val)，要么是 (val, in)，两种都认；
+  // 但 select 必须跟着条件一致地选出赢家。
+  const bool inIsLhs = cmp.getLhs() == in && cmp.getRhs() == val;
+  const bool inIsRhs = cmp.getLhs() == val && cmp.getRhs() == in;
+  if (!inIsLhs && !inIsRhs)
+    return false;
+
+  Value winner = inIsLhs ? in : val;
+  Value loser = inIsLhs ? val : in;
+  if (selVal.getTrueValue() != winner || selVal.getFalseValue() != loser)
+    return false;
+
+  if (inIsLhs)
+    return isReductionIndex(selIdx.getTrueValue()) &&
+           selIdx.getFalseValue() == idx;
+  return selIdx.getTrueValue() == idx &&
+         isReductionIndex(selIdx.getFalseValue());
+}
+
 /// linalg.generic 写的 rowwise 归约：
 ///   indexing_maps = [(d0,d1)->(d0,d1), (d0,d1)->(d0,0)]
 ///   iterator_types = ["parallel", "reduction"]
@@ -97,7 +166,7 @@ public:
 
   LogicalResult matchAndRewrite(linalg::GenericOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op.getInputs().size() != 1 || op.getOutputs().size() != 1)
+    if (op.getInputs().size() != 1)
       return failure();
 
     auto iterators = op.getIteratorTypesArray();
@@ -107,17 +176,34 @@ public:
       return failure();
 
     auto maps = op.getIndexingMapsArray();
-    if (maps.size() != 2 || maps[0].getNumResults() != 2 ||
-        maps[1].getNumResults() != 2)
+    if (maps.size() != op.getInputs().size() + op.getOutputs().size())
       return failure();
     if (maps[0] != AffineMap::getMultiDimIdentityMap(2, op.getContext()))
       return failure();
-    // 输出必须是 [rows, 1]：第二个下标恒为常量 0
-    auto zero = dyn_cast<AffineConstantExpr>(maps[1].getResult(1));
-    if (!zero || zero.getValue() != 0)
-      return failure();
+    // 每个输出都必须是 [rows, 1]：第二个下标恒为常量 0
+    for (AffineMap map : llvm::drop_begin(maps)) {
+      if (map.getNumResults() != 2)
+        return failure();
+      auto zero = dyn_cast<AffineConstantExpr>(map.getResult(1));
+      if (!zero || zero.getValue() != 0)
+        return failure();
+    }
 
     Block *body = op.getBody();
+    Value in, val, idx;
+    if (op.getOutputs().size() == 2 && matchArgmaxBody(body, in, val, idx)) {
+      auto idxType =
+          mlir::cast<MemRefType>(op.getOutputs()[1].getType()).getElementType();
+      if (!idxType.isInteger(32))
+        return failure();
+      return lowerReduce(op, rewriter, op.getInputs()[0], op.getOutputs()[0],
+                         ReduceKind::ARGMAX, op.getOutputs()[0],
+                         op.getOutputs()[1]);
+    }
+
+    if (op.getOutputs().size() != 1)
+      return failure();
+
     std::optional<ReduceKind> kind =
         matchReduceBody(body, body->getArgument(0), body->getArgument(1));
     if (!kind)

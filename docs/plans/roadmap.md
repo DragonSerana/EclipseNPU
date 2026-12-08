@@ -11,6 +11,8 @@
 > v0.8 变更：R2 完成，回填了两条影响主线形状的结论（详见 docs/plans/rtl-plan.md 与 docs/notes/design/rtl-r2.md §6）——① **布局由编译器决定**，不是硬件自动的（packed 行主序 + 2 的幂 bank 数 = 列访问 16 路冲突，慢 16 倍；padding/swizzle 是编译器的事）；② **存储不是"一块 512KB"，是"几块专用 buffer"**，lhs 和 rhs 在同一 bank 空间会互撞。→ isa.md 内存模型与 cycle 模型已同步，ops-audit §4.2 已补上端口/布局那一半的账。
 > v0.9 变更（2026-12）：**R3.1 完成，RTL 支线预算清零、整条挂起，回主线 H3.3。** 三条结论（突发数与公式误差 0、跨行无气泡、`DMA_FIXED_OVERHEAD` 实测 7 拍 vs 模型 16 拍）已入 rtl-r3.md §6.1 与 rtl-plan §4。挂起理由不是难度，是**下一个能兑现的结论（R3.2 取指拍数）在 cmodel 里没有位置**，重启触发条件见 rtl-plan §4 R3。**主线此刻的位置：H3.3 三算子还差 argmax（无 lowering / 无 e2e）与 attention（无）。**
 
+> v0.10 变更（2026-12）：**H3.3 argmax 完成**——linalg 的双输出 generic（`linalg.index` + `cmpf`/`select`）被认成 `REDUCE kind=argmax`，索引走独立的 i32 SRAM 缓冲并在指令后随 DMA_STORE 写回（`cols=2*count`），手写 golden（`tests/golden/argmax.easm`）与编译器版两版都对拍 numpy，值逐位一致、索引零错。主线当前位置：H3.3 只剩 attention。
+
 ## 指导原则
 
 核心技能锚点：MLIR lowering 栈（linalg / transform / memref / scf）、tiling 与调度、roofline 分析、ISA 协同设计、HIP/CK 算子调优。

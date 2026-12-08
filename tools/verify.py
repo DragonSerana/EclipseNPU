@@ -50,9 +50,14 @@ def parse_args():
     )
     ap.add_argument(
         "--reduce",
-        choices=["sum", "square_sum", "max"],
+        choices=["sum", "square_sum", "max", "argmax"],
         default=None,
         help="REDUCE 对拍：A[M,K] 沿 K 归约成 [M,1]（N=1），参考用 numpy",
+    )
+    ap.add_argument(
+        "--idx",
+        default=None,
+        help="REDUCE argmax 的索引输出（u32，[M,1]）；索引要求逐位精确",
     )
     ap.add_argument(
         "--broadcast",
@@ -152,6 +157,14 @@ def main():
         else:
             G = A.max(1)
         G = G.reshape(a.M, a.N).astype(np.float16)
+        # argmax 的索引是硬合同：逐位精确。并列取第一个，numpy 的 argmax 语义一致。
+        idx_bad = 0
+        if a.reduce == "argmax":
+            if not a.idx:
+                raise SystemExit("--reduce argmax 需要 --idx")
+            I = np.fromfile(a.idx, dtype=np.uint32).reshape(a.M, a.N)
+            Gi = A.argmax(1).astype(np.uint32).reshape(a.M, a.N)
+            idx_bad = int(np.count_nonzero(I != Gi))
         Cf, Gf = C.astype(np.float32), G.astype(np.float32)
         denom = np.linalg.norm(Cf) * np.linalg.norm(Gf)
         cos = float(np.dot(Cf.ravel(), Gf.ravel()) / denom) if denom > 0 else 0.0
@@ -160,13 +173,17 @@ def main():
             if np.abs(Gf).max() > 0
             else 0.0
         )
-        ok = (cos >= a.cos_tol) and (err < a.err_tol)
+        ok = (cos >= a.cos_tol) and (err < a.err_tol) and idx_bad == 0
         if a.quiet:
-            print(f"cosine={cos:.6f} err={err:.3e} {'PASS' if ok else 'FAIL'}")
+            extra = f" idx_bad={idx_bad}" if a.reduce == "argmax" else ""
+            print(f"cosine={cos:.6f} err={err:.3e}{extra} "
+                  f"{'PASS' if ok else 'FAIL'}")
         else:
             print("golden: numpy fp32 -> fp16（逐行归约，cmodel 内部 fp32 累加）")
             print(f"cosine = {cos:.6f}  (tol {a.cos_tol})")
             print(f"max rel err = {err:.3e}  (tol {a.err_tol})")
+            if a.reduce == "argmax":
+                print(f"index mismatch = {idx_bad}")
             print("PASS" if ok else "FAIL")
         return 0 if ok else 1
 

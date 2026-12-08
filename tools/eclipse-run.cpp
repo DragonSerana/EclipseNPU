@@ -47,7 +47,7 @@ std::vector<Insn> parseEasm(const char *path) {
   while (std::fgets(line, sizeof(line), fp)) {
     std::string s(line);
     s.erase(s.find_last_not_of(" \t\r\n") + 1);
-    if (s.empty())
+    if (s.empty() || s[0] == '#')
       continue;
     Insn insn;
     size_t pos = 0;
@@ -77,24 +77,60 @@ std::vector<Insn> parseEasm(const char *path) {
 
 } // namespace
 
+/// 一条 DMA_STORE 的 DDR 地址与字节数；多输出的算子（如 argmax 的值+索引）
+/// 用它精确指定要 dump 哪几块，而不必依赖“最后一条 store”。
+struct DumpSpec {
+  uint32_t ddr;
+  uint32_t bytes;
+  std::string path;
+};
+
+bool parseDumpSpec(const std::string &s, DumpSpec &spec) {
+  size_t c1 = s.find(':');
+  size_t c2 = (c1 == std::string::npos) ? c1 : s.find(':', c1 + 1);
+  if (c1 == std::string::npos || c2 == std::string::npos)
+    return false;
+  spec.ddr = static_cast<uint32_t>(
+      std::strtoul(s.substr(0, c1).c_str(), nullptr, 0));
+  spec.bytes = static_cast<uint32_t>(
+      std::strtoul(s.substr(c1 + 1, c2 - c1 - 1).c_str(), nullptr, 0));
+  spec.path = s.substr(c2 + 1);
+  return !spec.path.empty();
+}
+
 int main(int argc, char **argv) {
   if (argc < 4) {
-    std::fprintf(stderr,
-                 "usage: eclipse-run <input.easm> <out.raw> [in.raw ...]\n");
+    std::fprintf(stderr, "usage: eclipse-run <input.easm> <out.raw> "
+                         "[in.raw ...] [--dump <ddr>:<bytes>:<path> ...]\n");
     return 2;
   }
   const char *easmPath = argv[1];
   const char *outPath = argv[2];
+
+  std::vector<std::string> inputs;
+  std::vector<DumpSpec> dumps;
+  for (int i = 3; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--dump") == 0) {
+      if (i + 1 >= argc || !parseDumpSpec(argv[++i], dumps.emplace_back())) {
+        std::fprintf(stderr,
+                     "eclipse-run: bad --dump, want <ddr>:<bytes>:<path>\n");
+        return 2;
+      }
+      continue;
+    }
+    inputs.emplace_back(argv[i]);
+  }
 
   std::vector<Insn> insns = parseEasm(easmPath);
   Simulator sim;
 
   // 把输入 tensor 写进 DDR ABI 地址 DDR_ADDR+0x10000, +0x20000, ...（现为
   // 0x40010000, ...）
-  for (int i = 3; i < argc; ++i) {
-    FILE *fp = std::fopen(argv[i], "rb");
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    FILE *fp = std::fopen(inputs[i].c_str(), "rb");
     if (!fp) {
-      std::fprintf(stderr, "eclipse-run: cannot open '%s'\n", argv[i]);
+      std::fprintf(stderr, "eclipse-run: cannot open '%s'\n",
+                   inputs[i].c_str());
       return 2;
     }
     std::fseek(fp, 0, SEEK_END);
@@ -103,7 +139,7 @@ int main(int argc, char **argv) {
     std::vector<uint8_t> buf(size);
     std::fread(buf.data(), 1, size, fp);
     std::fclose(fp);
-    sim.writeDDR(DDR_ADDR + 0x10000 * (i - 2), buf.data(), buf.size());
+    sim.writeDDR(DDR_ADDR + 0x10000 * (i + 1), buf.data(), buf.size());
   }
 
   uint32_t outDdr = 0;
@@ -189,7 +225,19 @@ int main(int argc, char **argv) {
   std::printf("total cycle = %llu\n",
               static_cast<unsigned long long>(sim.totalCycles()));
 
-  if (outBytes > 0) {
+  // --dump 显式指定多块输出；没有指定时退回“最后一条 DMA_STORE”。
+  if (!dumps.empty()) {
+    for (const DumpSpec &spec : dumps) {
+      FILE *fp = std::fopen(spec.path.c_str(), "wb");
+      if (!fp) {
+        std::fprintf(stderr, "eclipse-run: cannot open '%s'\n",
+                     spec.path.c_str());
+        return 2;
+      }
+      std::fwrite(sim.cmodel().ddr(spec.ddr), 1, spec.bytes, fp);
+      std::fclose(fp);
+    }
+  } else if (outBytes > 0) {
     FILE *fp = std::fopen(outPath, "wb");
     if (!fp) {
       std::fprintf(stderr, "eclipse-run: cannot open '%s'\n", outPath);

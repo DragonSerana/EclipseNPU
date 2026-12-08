@@ -153,7 +153,8 @@
         上限 2048，也超过 uint16 的 65535（昇腾的 fp16 索引就卡死在 65535）。
         索引是"相对本次指令归约切片的偏移"（0 起），将来做跨块合并加 indexBase 是纯增量。
         索引 4 字节而 DMA 的 rows/cols 按 2B/元素算，搬索引数组时按 cols=2*count 表达，
-        ABI 里写清楚；IR 层用什么类型表达留到实现时定。
+        ABI 里写清楚。IR 层已定（2026-12）：SRAM/DDR 都用 memref<rows x 1 x i32>，
+        DMA 描述符写成 rows=rows / cols=2 / stride=4。
     输出 [rows,1] 正好接 ELEMENTWISE 的列广播（rhsBlk=1 / rhsStride=1）：softmax 的
         "减 max"、RMSNorm 的"乘 1/rms"直接复用第 5 条的读模式，不引入新概念。
     数值语义（合同见 docs/spec/accuracy.md）：行内固定二叉归约 + 指令内 fp32 累加器。

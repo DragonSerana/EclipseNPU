@@ -1,0 +1,8 @@
+# 手写 golden：一条 REDUCE kind=3 完成 [128,512] 的逐行 argmax（值 + 索引两条 DMA_STORE）。
+# 输入由 eclipse-run 写在 DDR_ADDR+0x10000（0x40010000）；输出值/索引分别在 +0x20000 / +0x30000。
+DMA_LOAD        desc=0x40000100 sram=0x10000000 ddr=0x40010000 rows=128 cols=512 srcStride=1024 dstStride=1024
+SYNC
+REDUCE          desc=0x40000140 dst=0x10040000 idx=0x10040200 src=0x10000000 rows=128 cols=512 kind=3
+SYNC
+DMA_STORE       desc=0x40000180 sram=0x10040000 ddr=0x40020000 rows=128 cols=1 srcStride=2 dstStride=2
+DMA_STORE       desc=0x400001c0 sram=0x10040200 ddr=0x40030000 rows=128 cols=2 srcStride=4 dstStride=4

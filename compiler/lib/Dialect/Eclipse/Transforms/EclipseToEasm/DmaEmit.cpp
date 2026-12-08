@@ -126,14 +126,17 @@ uint32_t emitDmaStoreOp(DmaStoreOp dmastoreOp, llvm::raw_ostream &fileOS,
   auto memrefType = mlir::cast<MemRefType>(allocOp.getType());
   auto rows = memrefType.getShape()[0];
   auto cols = memrefType.getShape()[1];
+  // ISA 的 cols/srcStride/dstStride 以 2 字节为单位，i32 索引数组按 cols=2*count 表达
+  const uint32_t elemBytes = memrefType.getElementTypeBitWidth() / 8;
+  const uint32_t colsUnit = cols * elemBytes / eclipse_runtime::DTYPE_SIZE;
   // TODO 目前 stride 只有 packed
-  auto srcStride = cols * eclipse_runtime::DTYPE_SIZE;
-  auto dstStride = cols * eclipse_runtime::DTYPE_SIZE;
+  auto srcStride = cols * elemBytes;
+  auto dstStride = cols * elemBytes;
 
   fileOS << llvm::formatv(
       "{0,-15} desc={1:x} sram={2:x} ddr={3:x} rows={4:d} cols={5:d} "
       "srcStride={6:d} dstStride={7:d}\n",
-      "DMA_STORE", descAddr, sram, addr, rows, cols, srcStride, dstStride);
+      "DMA_STORE", descAddr, sram, addr, rows, colsUnit, srcStride, dstStride);
 
   return descAddr + DESC_LEN;
 }
