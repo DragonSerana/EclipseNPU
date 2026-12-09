@@ -77,14 +77,19 @@ done：每层的标准是"cycle 能手算 + 波形与手算一致 + 歧义清单
    `kind=argmax`、i32 索引走独立 SRAM + DMA_STORE，手写 golden（`tests/golden/argmax.easm`）
    与编译器版都对拍、值逐位一致索引零错，两版 cycle 相同（6192）。**未做**：lm_head 的 N 分块
    （那是 matmul 的 N tiling，见 §5 第 1 条）、logits 落 DDR 再整块 REDUCE 的完整 pattern；
-3. attention（约 1.5 周）：组合 pattern（QK^T → 按行求 max → 广播减 → EXP → 按行求和 → 倒数 → 广播乘 → PV）+ KV cache 静态地址 DMA；手写 golden 版；对拍容差开工时写进文档；
-4. 每个算子：两版都过 hazard 检查器 + cycle 报告 + 编译器版 ≥ 手写版的 90%（同样调度下应该接近 100%，留 10% 是给调度差异的余量）。
+3. attention：**✅ 单头 + causal mask 已完成（2026-12）**——编译器版（`tests/e2e/attention_128.mlir`）与手写 golden（`tests/golden/attention.easm`）都对拍 torch fp16：cos 0.999995 / err 4.96e-4（容差 1e-2），两版都过 hazard。cycle：golden 14296 / 编译器 16696 = **85.6%，没到 90% 判据**；差值拆解（`tileK` 写死 16、Pn 落 DDR 后被切片读）写在 `docs/spec/accuracy.md`，属调度问题，记 H3.4。下面是原定的口径：**H3.3 只做单头 + causal mask**（2026-12 定），shape 取真 Qwen 的数：`seq=128`、`head_dim=64`、`scale=0.125` 折进 Q（`1/sqrt(64)` 在 fp16 里精确）。输入 Q/K/V `[128,64]` fp16 → O `[128,64]`。指令链：
+   `MATMUL(transB)` → `EWISE_ADD(mask)` → `REDUCE MAX` → `EWISE_SUB(列广播)` → `ACT EXP` → `REDUCE SUM` → `EWISE_DIV(列广播)` → `MATMUL`。
+   **causal mask 必须带**：预生成 `[128,128]` fp16 掩码（上三角 −inf、其余 0）放 DDR，加在 REDUCE MAX 之前，成本一条 `EWISE_ADD`（读 32KB ≈ 1040 拍）。不带 mask 的对拍对象就不是 Qwen 的 prefill。
+   两遍 softmax（先减行 max 再除和）是数值必需，不是优化：`exp` 输入超过 ~11 就 fp16 inf。
+   交付：手写 golden（`tests/golden/attention.easm`）+ 编译器版，两版对拍 torch fp16；容差开工时写进 `docs/spec/accuracy.md`。
+4. **多头 / GQA 的 lowering（H3.3 收尾，明确不推 H3.5）——未开工**：14 个 Q 头对 2 个 KV 头，`kv_head = q_head / 7`。补法是把 attention 链扩到 3D：`linalg.batch_matmul`（或带 batch 维的 generic matmul）+ 3D 的 reduce/ewise/act。**具体的坎**（2026-12 摸底）：①`Eclipse_SRAMMemRef` 是 2D，`eclipse.act`/`eclipse.reduce` 的 operand 都只收 2D；②`DmaEmit` 的地址算术假设 DDR 基址是 2D packed 的，batch 维要先把 3D 切出 2D 视图（rank-reduced subview）再算偏移；③GQA 的 7:1 广播在 linalg 里没有具名 op，得用带 batch 广播的 generic。工作量估计 1–2 天 + 3 个 lit。**不能推到 H3.5**：那头还有 RoPE、KV cache 写入、权重转换、层内 SRAM 编排，挤在一起出问题难归因。H3.5 只使用、不再造。
+5. 每个算子：两版都过 hazard 检查器 + cycle 报告 + 编译器版 ≥ 手写版的 90%（同样调度下应该接近 100%，留 10% 是给调度差异的余量）。
 
-做完的标志：三个算子两版对拍全过，性能线达标。
+做完的标志：三个算子两版对拍全过（attention 带 mask）、性能线达标、多头/GQA 的 lowering 有雏形（每个 head 一条 MATMUL 的循环）。
 
 ### H3.4 收尾（0.5–1 周）
 
-cycle-report-h3（分算子的 MAC/DMA 利用率）、ops-audit 定稿、CI 绿、给 H3.5 留移交注记（token 地址烘焙、KV cache 地址管理、权重转换工具的接口这些集成风险）。
+多头/GQA 的 lowering 收尾（若 H3.3 末尾没做完）、cycle-report-h3（分算子的 MAC/DMA 利用率）、ops-audit 定稿、CI 绿、给 H3.5 留移交注记（token 地址烘焙、KV cache 地址管理、权重转换工具的接口这些集成风险）。
 
 ## 3. 如果卡住了，按这个顺序砍
 

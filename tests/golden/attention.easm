@@ -1,0 +1,26 @@
+# 手写 golden：单头 attention（seq=128, d=64, scale 已折进 Q）+ causal mask，8 条指令。
+# 输入由 eclipse-run 写在 0x40010000 起（Q/K/V 各 16KB，mask 32KB）；输出 O 在 0x40050000。
+DMA_LOAD        desc=0x40000100 sram=0x10000000 ddr=0x40010000 rows=128 cols=64 srcStride=128 dstStride=128
+DMA_LOAD        desc=0x40000140 sram=0x10004000 ddr=0x40020000 rows=128 cols=64 srcStride=128 dstStride=128
+DMA_LOAD        desc=0x40000400 sram=0x10008000 ddr=0x40030000 rows=128 cols=64 srcStride=128 dstStride=128
+SYNC
+MATMUL          desc=0x40000180 dst=0x10014000 lhs=0x10000000 rhs=0x10004000 M=128 N=128 K=64 acc=0 ta=0 tb=1
+SYNC
+DMA_LOAD        desc=0x400001c0 sram=0x1000c000 ddr=0x40040000 rows=128 cols=128 srcStride=256 dstStride=256
+SYNC
+ELEMENTWISE_ADD desc=0x40000200 dst=0x1001c000 lhs=0x10014000 rhs=0x1000c000 rows=128 cols=128 blk=128 stride=128
+SYNC
+REDUCE          desc=0x40000240 dst=0x10024000 src=0x1001c000 rows=128 cols=128 kind=0
+SYNC
+ELEMENTWISE_SUB desc=0x40000280 dst=0x10025000 lhs=0x1001c000 rhs=0x10024000 rows=128 cols=128 blk=1 stride=1
+SYNC
+ACT             desc=0x400002c0 dst=0x1002d000 src=0x10025000 n=16384 kind=1
+SYNC
+REDUCE          desc=0x40000300 dst=0x10035000 src=0x1002d000 rows=128 cols=128 kind=1
+SYNC
+ELEMENTWISE_DIV desc=0x40000340 dst=0x10036000 lhs=0x1002d000 rhs=0x10035000 rows=128 cols=128 blk=1 stride=1
+SYNC
+MATMUL          desc=0x40000380 dst=0x1003e000 lhs=0x10036000 rhs=0x10008000 M=128 N=64 K=128 acc=0 ta=0 tb=0
+SYNC
+DMA_STORE       desc=0x400003c0 sram=0x1003e000 ddr=0x40050000 rows=128 cols=64 srcStride=128 dstStride=128
+SYNC

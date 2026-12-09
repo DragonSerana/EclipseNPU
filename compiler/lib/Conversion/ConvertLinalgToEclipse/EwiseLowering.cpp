@@ -40,6 +40,7 @@ void emitEwiseSequence(PatternRewriter &rewriter, Location loc, Value big,
 
   SyncOp::create(rewriter, loc);
   DmaStoreOp::create(rewriter, loc, outSram, outDDR);
+  SyncOp::create(rewriter, loc);
 
   memref::DeallocOp::create(rewriter, loc, outSram);
   memref::DeallocOp::create(rewriter, loc, smallSram);

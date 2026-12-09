@@ -231,3 +231,47 @@ docs/notes/knowledge/microarch.md）。合同**不钉这个顺序**——钉死�
   "fp16 输入时索引最大 65535"；tie 取第一个。我们的 vocab 151936 正好踩死这条，
   所以索引定 u32。
 
+
+## v0.2：attention（H3.3）
+
+### 口径
+
+- 单头，`seq=128`，`head_dim=64`；输入 `Q/K/V [128,64]` fp16，`mask [128,128]` fp16。
+- `scale = 1/sqrt(64) = 0.125` **折进 Q 的输入**（生成测试数据时就乘），不占一条指令；
+  0.125 是 2 的幂，fp16 里精确，乘法不引入新误差。
+- `mask` 是 causal 掩码：上三角（不含对角线）为 `-inf`，其余 0。加在 REDUCE MAX **之前**，
+  `-inf + x = -inf`、`exp(-inf) = 0`，不需要额外分支。`-inf` 用 fp16 的 `0xFC00` 表示。
+- 参考：**torch fp16 运算链** `softmax((Q @ K^T) + mask) @ V`（`Q @ K^T` 走 fp16 矩阵乘、
+  内部 fp32 累加；softmax 内部 fp32、写回 fp16）。不用 `F.scaled_dot_product_attention`：
+  它是融合 kernel，数值路径随版本/后端漂移。
+- 容差：`cos ≥ 0.999`，归一化 max rel err `< 1e-2`（与 matmul 同一口径）。
+
+### 误差来源与实测
+
+链上每个中间量都按 ISA 的粒度写回 fp16（S、S+mask、S−m、P、P̃ 各一次舍入），
+`REDUCE` 内部 fp32 累加、只在写回时舍入一次。所以相对 matmul 多了 3～4 次 fp16 舍入，
+但都在 `2^-11 ≈ 5e-4` 量级。
+
+实测（seed=0，`tools/accuracy_check.py --filter attention`）：
+`cos = 0.999995`，归一化 max rel err `4.96e-4`，约为容差的 1/20。
+
+### 性能线：实测 85.6%，**没达到 90% 的判据**
+
+| 版本 | cycle | 说明 |
+| --- | --- | --- |
+| 手写 golden（`tests/golden/attention.easm`） | 14296 | 中间量全留 SRAM；两个 MATMUL 各一条指令（K=64 / K=128） |
+| 编译器版（`tests/e2e/attention_128.mlir`） | 16696 | 逐 op lowering；K 固定按 `tileK=16` 切 |
+
+比值 `14296 / 16696 = 85.6%`，比 90% 的判据差 4.4 个点。差值拆开（约 2.4k 拍）：
+
+- **K 固定切 16**：两个 matmul 各被切成 4 / 8 条指令，多出 5 条 DMA、10 个 SYNC、
+  更多描述符；ISA 的 MATMUL 本身支持 K≤1024，一条就能做完。约 0.3k 拍。
+- **Pn 必须落一次 DDR**：softmax 的输出被 PV 的 MATMUL 按 tile（列切片）读，
+  `eclipse-elide-copies` 只能消"整块 store → 整块 load"的往返，切片的读消不掉；
+  store 32KB + 8 次 tile load ≈ 1.4k 拍。
+- 其余是两条指令链的零头。
+
+结论：这 4.4 个点的差距**不是 cmodel 或数值问题，是调度**——`tileK` 该按 SRAM 容量
+自适应（而不是写死 16），以及切片读需要融合才能消。两条都记进 H3.4 的 cycle 报告，
+H3.5 的 SRAM 编排阶段还。**不为了让判据好看去改 golden 的调度**：golden 是"手写能到多好"
+的规格书，不是"照着编译器写"的作业。

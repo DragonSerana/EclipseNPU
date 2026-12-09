@@ -62,6 +62,8 @@ CASES = [
     # argmax：双输出（值 f16 + 索引 u32）。K=512 而不是 128，让行内索引跨过 255，
     # 顺便验证 u32 索引不是单字节/单行截断。
     {"name": "reduce_argmax_128",     "M": 128, "N": 1, "K": 512, "op": "reduce", "reduce": "argmax",     "bias": False, "relu": False},
+    # 单头 attention：M=seq=128，N=head_dim=64，K 忽略；Q 已乘 0.125，mask 是 causal。
+    {"name": "attention_128",         "M": 128, "N": 64, "K": 64, "op": "attention", "bias": False, "relu": False},
 ]
 
 
@@ -83,7 +85,9 @@ def gen_inputs(case, seed, out_dir):
     cmd = [sys.executable, GEN, out_dir, "--M", str(case["M"]), "--N", str(case["N"]),
            "--K", str(case["K"]), "--seed", str(seed)]
     op = case["op"]
-    if op in ACT_OPS:
+    if op == "attention":
+        cmd.append("--attention")
+    elif op in ACT_OPS:
         cmd += ["--act", op]
     elif op == "reduce":
         cmd += ["--reduce", case["reduce"]]
@@ -152,9 +156,13 @@ def parse_metrics(out):
 
 def check_verify(case, out_raw, data_dir):
     op = case["op"]
-    cmd = [sys.executable, VERIFY, out_raw, os.path.join(data_dir, "a.raw")]
-    if op not in ACT_OPS and op != "reduce":
-        cmd.append(os.path.join(data_dir, "b.raw"))
+    # attention 的"主输入"是 q.raw，其余 K/V/mask 走 flag；没有 b.raw
+    if op == "attention":
+        cmd = [sys.executable, VERIFY, out_raw, os.path.join(data_dir, "q.raw")]
+    else:
+        cmd = [sys.executable, VERIFY, out_raw, os.path.join(data_dir, "a.raw")]
+        if op not in ACT_OPS and op != "reduce":
+            cmd.append(os.path.join(data_dir, "b.raw"))
     cmd += ["--M", str(case["M"]), "--N", str(case["N"]), "--K", str(case["K"]),
             "--quiet"]
     if op in ACT_OPS:
@@ -168,6 +176,13 @@ def check_verify(case, out_raw, data_dir):
         cmd += ["--bias", os.path.join(data_dir, "bias.raw")]
     if case["relu"]:
         cmd.append("--relu")
+    if case["op"] == "attention":
+        cmd += [
+            "--attention",
+            "--attn-k", os.path.join(data_dir, "k.raw"),
+            "--attn-v", os.path.join(data_dir, "v.raw"),
+            "--attn-mask", os.path.join(data_dir, "mask.raw"),
+        ]
     if case.get("reduce") == "argmax":
         cmd += ["--idx", os.path.join(data_dir, "idx.raw")]
     r = run(cmd)
@@ -201,9 +216,13 @@ def main():
         try:
             gen_inputs(case, a.seed, data_dir)
             compile_mlir(os.path.join(E2E, name + ".mlir"), easm, a.layout)
-            inputs = [os.path.join(data_dir, "a.raw")]
-            if case["op"] not in ACT_OPS and case["op"] != "reduce":
-                inputs.append(os.path.join(data_dir, "b.raw"))
+            if case["op"] == "attention":
+                inputs = [os.path.join(data_dir, n + ".raw")
+                          for n in ("q", "k", "v", "mask")]
+            else:
+                inputs = [os.path.join(data_dir, "a.raw")]
+                if case["op"] not in ACT_OPS and case["op"] != "reduce":
+                    inputs.append(os.path.join(data_dir, "b.raw"))
             if case["bias"]:
                 inputs.append(os.path.join(data_dir, "bias.raw"))
             dumps = []

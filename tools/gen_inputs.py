@@ -61,6 +61,11 @@ def parse_args():
         help="ACT 模式：只生成单输入 a.raw[M,N]（K 忽略）",
     )
     ap.add_argument(
+        "--attention",
+        action="store_true",
+        help="ATTENTION 模式：Q/K/V[M,N]（Q 已乘 0.125）+ causal mask[M,M]",
+    )
+    ap.add_argument(
         "--reduce",
         choices=["sum", "square_sum", "max", "argmax"],
         default=None,
@@ -83,6 +88,8 @@ def main():
         raise SystemExit("--act 与 --ewise 不能同时用")
     if a.reduce and (a.act or a.ewise or a.bias):
         raise SystemExit("--reduce 是单输入归约，不能和 --act/--ewise/--bias 一起用")
+    if a.attention and (a.act or a.ewise or a.reduce or a.bias):
+        raise SystemExit("--attention 不能和 --act/--ewise/--reduce/--bias 一起用")
     if a.act and a.bias:
         raise SystemExit("--act 是一元算子，没有 bias")
     if a.broadcast and not a.ewise:
@@ -96,6 +103,18 @@ def main():
         A = act_values(a.act, a.M * a.N, rng).astype(np.float16).reshape(a.M, a.N)
         A.tofile(os.path.join(a.out_dir, "a.raw"))
         print(f"wrote {os.path.join(a.out_dir, 'a.raw')} ({A.shape}) act={a.act}")
+        return
+
+    if a.attention:
+        # Q 已经乘过 0.125（1/sqrt(64)），mask 是上三角 -inf 的 causal 掩码
+        shape = (a.M, a.N)
+        q = (rng.standard_normal(shape) * 0.125).astype(np.float16)
+        k = rng.standard_normal(shape).astype(np.float16)
+        v = rng.standard_normal(shape).astype(np.float16)
+        mask = np.triu(np.full((a.M, a.M), -np.inf), k=1).astype(np.float16)
+        for name, arr in (("q", q), ("k", k), ("v", v), ("mask", mask)):
+            arr.tofile(os.path.join(a.out_dir, f"{name}.raw"))
+        print(f"wrote {a.out_dir} (q/k/v {shape}, mask {mask.shape}) attention")
         return
 
     if a.reduce:

@@ -36,6 +36,8 @@ LogicalResult lowerAct(Operation *op, PatternRewriter &rewriter, Value src,
 
   SyncOp::create(rewriter, loc);
   DmaStoreOp::create(rewriter, loc, dstSram, dstDDR);
+  // store 之后要 fence：DMA 是异步的，后续 op 可能立刻来读这块 DDR
+  SyncOp::create(rewriter, loc);
 
   memref::DeallocOp::create(rewriter, loc, dstSram);
   memref::DeallocOp::create(rewriter, loc, srcSram);

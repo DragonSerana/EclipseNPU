@@ -9,3 +9,4 @@ EclipseNPU.code-workspace
 
 # 手写的 argmax golden 是源文件，不是 matmul_golden 那样的生成物
 !tests/golden/argmax.easm
+!tests/golden/attention.easm

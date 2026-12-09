@@ -17,13 +17,13 @@
 - 用户反复强调过的原话：「你和我说目标是什么，然后我实现，你在看问题」。
 - 结论要**回填文档**（spec / plan / notes），这是本项目的一等制度。
 
-## 2. 验证过的基线（2026-12-08 实跑，全绿）
+## 2. 验证过的基线（2026-12-09 实跑，全绿）
 
 | 命令 | 结果 |
 | --- | --- |
-| `ninja -C build check-eclipse` | **23/23 PASS**（lit） |
-| `ninja -C build check-golden` | `total = 11536`，max rel err `6.1e-4`（容差 1e-2），no hazards；外加 argmax golden（值逐位、索引零错）；**PASS** |
-| `ninja -C build check-accuracy` | **ALL PASS**（29 个 e2e 用例，含 argmax） |
+| `ninja -C build check-eclipse` | **24/24 PASS**（lit） |
+| `ninja -C build check-golden` | `total = 11536`，no hazards；外加 argmax golden（值逐位、索引零错）与 attention golden（cos 0.999996，**PASS**） |
+| `ninja -C build check-accuracy` | **ALL PASS**（30 个 e2e 用例，含 argmax / attention） |
 
 **改动文档后先跑这三条**，别把基线弄脏。`11536` 是 H1 的历史基线，**必须永远可复现**。
 
@@ -38,14 +38,33 @@
 | matmul | ⚠️ **只做了 K 分块**（tileK=16 + accumulate 接力、dst 驻 SRAM）。N/M 分块、lhs 跨 N-tile 驻留、linalg 侧转置、DDR 静态布局、K 不整除会崩——五条欠账见 `h3-plan §5` |
 | reduce（max / sum / square_sum） | ✅ |
 | argmax | ✅ 双输出（值 + i32 索引）、linalg 认 cmp/select 形状、golden + 编译器两版对拍 |
-| **attention** | ❌ **← 下一步** |
+| attention | ✅ 单头 + causal mask：linalg 8-op 链（`QK^T` 用 transB，未物理转置）、golden + 编译器两版对拍 torch；编译器版 85.6% 于 golden（未到 90%，差值拆解见 `accuracy.md`） |
+| 多头/GQA | ❌ **← 下一步**：attention 链要扩到 3D（batched matmul + 3D reduce/ewise/act），坎见 `h3-plan §2.3` 第 4 条 |
 
-## 4. 下一步任务：attention
+## 4. 下一步任务：多头/GQA（attention 的 3D 扩展）
 
-attention = 7 个既有算子的链（`QK^T` → 行 max → 广播减 → EXP → 行和 → 广播除 → PV），
-不引入新指令。四步：①容差与 shape 写进 `accuracy.md`（单头 seq=128、d=64、scale 折进 Q）；
-②手写 golden `attention.easm` 对拍 torch 定误差；③linalg 7-op 链编译（现有 pattern 够，
-但 `QK^T` 的转置要在 linalg 侧解决）；④接进 `accuracy_check`（三输入 + torch 参考 + 两处 dump）。
+单头 attention 已完成（见 §3 表与下面"落地结果"）。下一步是把链扩到 14 Q 头 / 2 KV 头：
+
+1. **batched matmul**：`linalg.batch_matmul` 加 pattern（ISA 没有 batch，lowering 就是一个
+   `scf.for` + 每头一次 MATMUL）；QK^T 的转置形式要带 batch 维（4 个 iterator）。
+2. **3D softmax**：`Eclipse_SRAMMemRef` 只收 2D，reduce/ewise/act 都得先能处理 `[B,M,N]`
+   （按 batch 切 2D rank-reduced subview，或给 op 加 batch 维）。
+3. **GQA 广播**：`kv_head = q_head/7` 在 linalg 里没有具名 op，要写带 batch 广播的 generic。
+4. `DmaEmit` 的地址算术目前假设 2D packed 基址，batch 维的偏移要一起改。
+
+这一步**别推到 H3.5**（那头还有 RoPE/KV cache/权重转换，挤在一起出问题难归因）。
+背景与决策见 `h3-plan §2.3` 第 4 条。
+
+### attention 的落地结果（✅ 已完成，2026-12）
+
+单头 `seq=128/d=64/scale 折进 Q` 全链路打通，四个坑都踩过了，留给下一步的注记：
+- **`QKᵀ` 不需要物理转置**：linalg 侧写成 generic matmul（maps `(d0,d1,d2)->(d0,d1)/(d2,d1)/(d0,d2)`），
+  lowering 认成 `MATMUL{transB=1}`。`linalg.matmul_transpose_b` 在这版 MLIR 里不存在。
+- **每条 DMA_STORE 后必须补 SYNC**：DMA 是异步的，链上"store 完立刻 load"会被 hazard 检查器
+  判 RAW。四个 lowering 都加了，SYNC 在模型里 0 拍。
+- **`DmaEmit` 要剥 `memref.cast`**：scf.for 展开后 subview 的静态 offset 被 cast 成动态 offset，
+  cast 折不掉，原来直接 `llvm_unreachable`。
+- **`tileK=16` 写死**是 85.6% 的主因之一（ISA 的 MATMUL 一条能做 K≤1024）。
 
 ### 以下是 argmax 的旧计划（✅ 已完成，留档）
 

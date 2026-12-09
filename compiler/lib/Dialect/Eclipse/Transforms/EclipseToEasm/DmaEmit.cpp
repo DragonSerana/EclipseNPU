@@ -42,7 +42,11 @@ uint32_t ddrBaseAddr(Value base) {
 
 uint32_t emitDmaLoadOp(DmaLoadOp dmaloadOp, llvm::raw_ostream &fileOS,
                        uint32_t descAddr) {
-  auto src = dmaloadOp.getSrc();
+  Value src = dmaloadOp.getSrc();
+  // 循环展开后，subview 的静态 offset 会被 cast 成动态 offset（类型不同、折不掉），
+  // 这里把 cast 剥掉再按底下的 subview/cast 算地址和 stride。
+  while (auto castOp = src.getDefiningOp<memref::CastOp>())
+    src = castOp.getSource();
   uint32_t sram = dmaloadOp.getDst().getDefiningOp<SramOp>().getAddr();
 
   if (auto castOp =

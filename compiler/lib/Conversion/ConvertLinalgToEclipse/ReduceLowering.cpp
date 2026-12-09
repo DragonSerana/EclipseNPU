@@ -60,6 +60,7 @@ LogicalResult lowerReduce(Operation *op, PatternRewriter &rewriter, Value src,
     DmaStoreOp::create(rewriter, loc, idxSram, idxDDR);
     memref::DeallocOp::create(rewriter, loc, idxSram);
   }
+  SyncOp::create(rewriter, loc);
 
   memref::DeallocOp::create(rewriter, loc, dstSram);
   memref::DeallocOp::create(rewriter, loc, srcSram);

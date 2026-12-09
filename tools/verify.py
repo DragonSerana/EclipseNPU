@@ -60,6 +60,14 @@ def parse_args():
         help="REDUCE argmax 的索引输出（u32，[M,1]）；索引要求逐位精确",
     )
     ap.add_argument(
+        "--attention",
+        action="store_true",
+        help="ATTENTION 对拍：Q 走 a、K/V/mask 走 --attn-k/--attn-v/--attn-mask",
+    )
+    ap.add_argument("--attn-k", default=None)
+    ap.add_argument("--attn-v", default=None)
+    ap.add_argument("--attn-mask", default=None)
+    ap.add_argument(
         "--broadcast",
         choices=["row", "col", "blk"],
         default=None,
@@ -127,6 +135,27 @@ def act_ulp(c_bits, g_bits):
     return int(ulp.max()), int(np.count_nonzero(bad))
 
 
+def attention_reference(Q, K, V, mask):
+    """参考：torch fp16 的运算链（QK^T -> +mask -> softmax -> PV）；无 torch 时用 fp32 模拟。"""
+    if HAS_TORCH:
+        import torch
+
+        q = torch.from_numpy(Q)
+        k = torch.from_numpy(K)
+        v = torch.from_numpy(V)
+        s = (q @ k.T) + torch.from_numpy(mask)
+        p = torch.softmax(s.float(), dim=-1).half()
+        return (p.float() @ v.float()).half().numpy().astype(np.float32)
+
+    qk = (Q.astype(np.float32) @ K.astype(np.float32).T).astype(np.float16)
+    s = qk.astype(np.float32) + mask.astype(np.float32)
+    e = np.exp(s - s.max(1, keepdims=True))
+    p = (e / e.sum(1, keepdims=True)).astype(np.float16)
+    return (p.astype(np.float32) @ V.astype(np.float32)).astype(np.float16).astype(
+        np.float32
+    )
+
+
 def main():
     a = parse_args()
     if a.act and a.ewise:
@@ -134,6 +163,33 @@ def main():
 
     A = np.fromfile(a.a, dtype=np.float16)
     C = np.fromfile(a.c, dtype=np.float16).reshape(a.M, a.N)
+
+    if a.attention:
+        if not (a.attn_k and a.attn_v and a.attn_mask):
+            raise SystemExit("--attention 需要 --attn-k/--attn-v/--attn-mask")
+        shape = (a.M, a.N)
+        Q = A.reshape(shape)
+        K = np.fromfile(a.attn_k, dtype=np.float16).reshape(shape)
+        V = np.fromfile(a.attn_v, dtype=np.float16).reshape(shape)
+        mask = np.fromfile(a.attn_mask, dtype=np.float16).reshape(a.M, a.M)
+        G = attention_reference(Q, K, V, mask)
+        Cf, Gf = C.astype(np.float32), G
+        denom = np.linalg.norm(Cf) * np.linalg.norm(Gf)
+        cos = float(np.dot(Cf.ravel(), Gf.ravel()) / denom) if denom > 0 else 0.0
+        err = (
+            float(np.abs(Cf - Gf).max() / np.abs(Gf).max())
+            if np.abs(Gf).max() > 0
+            else 0.0
+        )
+        ok = (cos >= a.cos_tol) and (err < a.err_tol)
+        if a.quiet:
+            print(f"cosine={cos:.6f} err={err:.3e} {'PASS' if ok else 'FAIL'}")
+        else:
+            print("golden: torch fp16 运算链（QK^T -> +mask -> softmax -> PV）")
+            print(f"cosine = {cos:.6f}  (tol {a.cos_tol})")
+            print(f"max rel err = {err:.3e}  (tol {a.err_tol})")
+            print("PASS" if ok else "FAIL")
+        return 0 if ok else 1
 
     if a.act:
         G = act_reference(a.act, A.reshape(a.M, a.N))
