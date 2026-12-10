@@ -64,6 +64,9 @@ CASES = [
     {"name": "reduce_argmax_128",     "M": 128, "N": 1, "K": 512, "op": "reduce", "reduce": "argmax",     "bias": False, "relu": False},
     # 单头 attention：M=seq=128，N=head_dim=64，K 忽略；Q 已乘 0.125，mask 是 causal。
     {"name": "attention_128",         "M": 128, "N": 64, "K": 64, "op": "attention", "bias": False, "relu": False},
+    # 多头 + GQA（2 个 Q 头 / 1 个 KV 头），整条链 3D，lowering 逐 head 展开。
+    {"name": "attention_multihead_128", "M": 128, "N": 64, "K": 64, "op": "attention_multi",
+     "heads": 2, "kv_heads": 1, "bias": False, "relu": False},
 ]
 
 
@@ -87,6 +90,9 @@ def gen_inputs(case, seed, out_dir):
     op = case["op"]
     if op == "attention":
         cmd.append("--attention")
+    elif op == "attention_multi":
+        cmd += ["--attention-multi", "--heads", str(case["heads"]),
+                "--kv-heads", str(case["kv_heads"])]
     elif op in ACT_OPS:
         cmd += ["--act", op]
     elif op == "reduce":
@@ -157,7 +163,7 @@ def parse_metrics(out):
 def check_verify(case, out_raw, data_dir):
     op = case["op"]
     # attention 的"主输入"是 q.raw，其余 K/V/mask 走 flag；没有 b.raw
-    if op == "attention":
+    if op in ("attention", "attention_multi"):
         cmd = [sys.executable, VERIFY, out_raw, os.path.join(data_dir, "q.raw")]
     else:
         cmd = [sys.executable, VERIFY, out_raw, os.path.join(data_dir, "a.raw")]
@@ -176,6 +182,15 @@ def check_verify(case, out_raw, data_dir):
         cmd += ["--bias", os.path.join(data_dir, "bias.raw")]
     if case["relu"]:
         cmd.append("--relu")
+    if case["op"] == "attention_multi":
+        cmd += [
+            "--attention-multi",
+            "--heads", str(case["heads"]),
+            "--kv-heads", str(case["kv_heads"]),
+            "--attn-k", os.path.join(data_dir, "k.raw"),
+            "--attn-v", os.path.join(data_dir, "v.raw"),
+            "--attn-mask", os.path.join(data_dir, "mask.raw"),
+        ]
     if case["op"] == "attention":
         cmd += [
             "--attention",
@@ -216,7 +231,7 @@ def main():
         try:
             gen_inputs(case, a.seed, data_dir)
             compile_mlir(os.path.join(E2E, name + ".mlir"), easm, a.layout)
-            if case["op"] == "attention":
+            if case["op"] in ("attention", "attention_multi"):
                 inputs = [os.path.join(data_dir, n + ".raw")
                           for n in ("q", "k", "v", "mask")]
             else:
@@ -226,6 +241,11 @@ def main():
             if case["bias"]:
                 inputs.append(os.path.join(data_dir, "bias.raw"))
             dumps = []
+            if case["op"] == "attention_multi":
+                # 输出 [H,S,D]，最后 H 条 store 就是输出，地址连续，dump 整块
+                stores = parse_stores(easm)[-case["heads"]:]
+                total = sum(s[1] for s in stores)
+                dumps = [(stores[0][0], total, os.path.join(data_dir, "out.raw"))]
             if case.get("reduce") == "argmax":
                 # 值先写、索引后写；两条 store 的地址/长度从 .easm 里读，避免写死
                 val, idx = parse_stores(easm)

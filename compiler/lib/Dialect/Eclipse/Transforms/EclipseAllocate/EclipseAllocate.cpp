@@ -2,7 +2,6 @@
 #include "eclipse/Dialect/Eclipse/EclipseDialect.h"
 #include "eclipse/Dialect/Eclipse/Transforms/AllocationPasses.h"
 
-#include "SramAllocator.h"
 #include "eclipse/Dialect/Eclipse/EclipseOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -12,6 +11,7 @@
 #include "runtime/include/eclipse_isa.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <cstdint>
 
 namespace mlir::eclipse {
@@ -27,9 +27,6 @@ public:
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    SramAllocator sramAlloc(::eclipse_runtime::SRAM_ADDR,
-                            ::eclipse_runtime::SRAM_SIZE);
-
     // TODO.
     // ddr地址alloc,暂时先写死，这里为了避开命令队列区，在mamtmul_golden.cpp的CMD_BASE宏
     uint32_t curDdrAddr = ::eclipse_runtime::DDR_ADDR + 0x10000;
@@ -75,7 +72,82 @@ public:
       });
     }
 
-    module->walk([&](memref::AllocOp alloc) {
+    // 按程序顺序扫 alloc/dealloc：dealloc 之后的空间可以被后面的 alloc 复用。
+    // 之前是纯 bump，链式算子的中间 buffer 永远不回收，multi-head attention 直接爆 SRAM。
+    struct FreeRange {
+      uint32_t begin, end;
+    };
+    llvm::SmallVector<FreeRange, 8> freeRanges{
+        {::eclipse_runtime::SRAM_ADDR,
+         ::eclipse_runtime::SRAM_ADDR + ::eclipse_runtime::SRAM_SIZE}};
+    auto byBegin = [](const FreeRange &a, const FreeRange &b) {
+      return a.begin < b.begin;
+    };
+
+    auto takeRange = [&](uint32_t begin, uint32_t end) {
+      freeRanges.erase(
+          std::remove_if(freeRanges.begin(), freeRanges.end(),
+                         [&](const FreeRange &r) {
+                           return r.begin == begin && r.end == end;
+                         }),
+          freeRanges.end());
+    };
+
+    auto allocRange = [&](uint32_t size, uint32_t align) -> uint32_t {
+      for (auto it = freeRanges.begin(); it != freeRanges.end(); ++it) {
+        uint32_t start = (it->begin + align - 1) / align * align;
+        if (start + size <= it->end) {
+          FreeRange r = *it;
+          freeRanges.erase(it);
+          if (r.begin < start)
+            freeRanges.push_back({r.begin, start});
+          if (start + size < r.end)
+            freeRanges.push_back({start + size, r.end});
+          std::sort(freeRanges.begin(), freeRanges.end(), byBegin);
+          return start;
+        }
+      }
+      return 0;
+    };
+
+    // dealloc 的 operand 在 RAUW 之后是 SramOp 的结果，用它反查地址/大小
+    llvm::DenseMap<Value, std::pair<uint32_t, uint32_t>> sramSpans;
+
+    // 先按程序顺序收集所有 op（后面会在遍历中 erase alloc）
+    llvm::SmallVector<Operation *> ops;
+    module->walk([&](Operation *op) { ops.push_back(op); });
+    llvm::DenseMap<Operation *, unsigned> opIndex;
+    for (unsigned i = 0; i < ops.size(); ++i)
+      opIndex[ops[i]] = i;
+
+    for (Operation *op : ops) {
+      if (auto dealloc = llvm::dyn_cast<memref::DeallocOp>(op)) {
+        auto it = sramSpans.find(dealloc.getMemref());
+        if (it != sramSpans.end()) {
+          // elide-copies 会把消费者重定向到生产者的 SRAM buffer，可能留下
+          // "dealloc 之后还有 use" 的值。这种不能回收，否则被后面的 alloc 复用会踩数据。
+          bool usedAfter = false;
+          auto deallocIdx = opIndex.lookup(op);
+          for (auto &use : dealloc.getMemref().getUses()) {
+            Operation *owner = use.getOwner();
+            auto it2 = opIndex.find(owner);
+            if (it2 != opIndex.end() && it2->second > deallocIdx) {
+              usedAfter = true;
+              break;
+            }
+          }
+          if (!usedAfter) {
+            freeRanges.push_back({it->second.first,
+                                  it->second.first + it->second.second});
+            std::sort(freeRanges.begin(), freeRanges.end(), byBegin);
+          }
+        }
+        continue;
+      }
+      auto alloc = llvm::dyn_cast<memref::AllocOp>(op);
+      if (!alloc)
+        continue;
+
       auto memType = mlir::cast<MemRefType>(alloc.getType());
       auto memSpace = memType.getMemorySpaceAsInt();
 
@@ -106,8 +178,8 @@ public:
             it != goldenLayout.end()) {
           addr = it->second;
         } else {
-          addr = sramAlloc.allocate(static_cast<uint32_t>(size),
-                                    static_cast<uint32_t>(alignment));
+          addr = allocRange(static_cast<uint32_t>(size),
+                            static_cast<uint32_t>(alignment));
         }
         if (addr == 0) {
           alloc->emitError("SRAM allocation failed: out of SRAM");
@@ -119,13 +191,14 @@ public:
         auto sramOp =
             SramOp::create(builder, alloc->getLoc(), alloc.getType(), addr);
         alloc.getResult().replaceAllUsesWith(sramOp.getBuffer());
+        sramSpans[sramOp.getBuffer()] = {addr, static_cast<uint32_t>(size)};
         alloc.erase();
       } else {
         auto addrAttr = builder_ctx.getI64IntegerAttr(curDdrAddr);
         alloc->setAttr("eclipse.ddr_addr", addrAttr);
         curDdrAddr += ddrStride;
       }
-    });
+    }
   }
 };
 

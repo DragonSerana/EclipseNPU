@@ -21,16 +21,13 @@ MemRefType sramTypeOf(Value v) {
   return MemRefType::get(t.getShape(), t.getElementType());
 }
 
-void emitEwiseSequence(PatternRewriter &rewriter, Location loc, Value big,
-                       Value small, Value out,
-                       function_ref<void(Value, Value, Value)> build) {
-  Value bigDDR = toDDR(rewriter, loc, big);
-  Value smallDDR = toDDR(rewriter, loc, small);
-  Value outDDR = toDDR(rewriter, loc, out);
-
-  Value bigSram = memref::AllocOp::create(rewriter, loc, sramTypeOf(big));
-  Value smallSram = memref::AllocOp::create(rewriter, loc, sramTypeOf(small));
-  Value outSram = memref::AllocOp::create(rewriter, loc, sramTypeOf(out));
+/// 2D 的逐元素本体：三个参数已经是 DDR 视图。
+void emitEwiseDdr(PatternRewriter &rewriter, Location loc, Value bigDDR,
+                  Value smallDDR, Value outDDR,
+                  function_ref<void(Value, Value, Value)> build) {
+  Value bigSram = memref::AllocOp::create(rewriter, loc, sramTypeOf(bigDDR));
+  Value smallSram = memref::AllocOp::create(rewriter, loc, sramTypeOf(smallDDR));
+  Value outSram = memref::AllocOp::create(rewriter, loc, sramTypeOf(outDDR));
 
   DmaLoadOp::create(rewriter, loc, bigDDR, bigSram);
   DmaLoadOp::create(rewriter, loc, smallDDR, smallSram);
@@ -47,6 +44,13 @@ void emitEwiseSequence(PatternRewriter &rewriter, Location loc, Value big,
   memref::DeallocOp::create(rewriter, loc, bigSram);
 }
 
+void emitEwiseSequence(PatternRewriter &rewriter, Location loc, Value big,
+                       Value small, Value out,
+                       function_ref<void(Value, Value, Value)> build) {
+  emitEwiseDdr(rewriter, loc, toDDR(rewriter, loc, big),
+               toDDR(rewriter, loc, small), toDDR(rewriter, loc, out), build);
+}
+
 /// linalg 的具名二元逐元素算子：形状必然相同，直接当无广播处理。
 template <typename LinalgOpTy, typename EclipseOpTy>
 class EwiseLowering : public OpRewritePattern<LinalgOpTy> {
@@ -55,6 +59,9 @@ public:
 
   LogicalResult matchAndRewrite(LinalgOpTy op,
                                 PatternRewriter &rewriter) const override {
+    auto outType = mlir::dyn_cast<MemRefType>(op.getOutputs()[0].getType());
+    if (!outType || outType.getRank() != 2)
+      return failure();
     Location loc = op.getLoc();
     emitEwiseSequence(rewriter, loc, op.getInputs()[0], op.getInputs()[1],
                       op.getOutputs()[0], [&](Value lhs, Value rhs, Value dst) {
@@ -228,6 +235,151 @@ public:
   }
 };
 
+/// 3D 逐元素：[B,M,N] op [B,M,N] 或 [B,M,N] op [B,M,1]（列广播），逐 batch 发一条 EWISE。
+class BatchedEwiseLowering : public OpRewritePattern<linalg::GenericOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(linalg::GenericOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getInputs().size() != 2 || op.getOutputs().size() != 1)
+      return failure();
+    if (!llvm::all_of(op.getIteratorTypesArray(), [](utils::IteratorType t) {
+          return t == utils::IteratorType::parallel;
+        }))
+      return failure();
+    if (op.getIteratorTypesArray().size() != 3)
+      return failure();
+
+    Block &body = op.getRegion().front();
+    auto yieldOp = llvm::dyn_cast<linalg::YieldOp>(body.getTerminator());
+    if (!yieldOp || yieldOp.getValues().size() != 1)
+      return failure();
+    Operation *compute = yieldOp.getValues()[0].getDefiningOp();
+    if (!compute || compute->getBlock() != &body ||
+        compute->getNumOperands() != 2)
+      return failure();
+    auto bin = binOpOf(compute);
+    if (!bin)
+      return failure();
+    auto argIndex = [&](Value v) -> int {
+      auto arg = llvm::dyn_cast<BlockArgument>(v);
+      if (!arg || arg.getOwner() != &body)
+        return -1;
+      return static_cast<int>(arg.getArgNumber());
+    };
+    int aIdx = argIndex(compute->getOperand(0));
+    int bIdx = argIndex(compute->getOperand(1));
+    if (aIdx < 0 || bIdx < 0)
+      return failure();
+
+    auto in0Type = mlir::dyn_cast<MemRefType>(op.getInputs()[0].getType());
+    auto in1Type = mlir::dyn_cast<MemRefType>(op.getInputs()[1].getType());
+    auto outType = mlir::dyn_cast<MemRefType>(op.getOutputs()[0].getType());
+    if (!in0Type || !in1Type || !outType || !in0Type.hasStaticShape() ||
+        !in1Type.hasStaticShape() || !outType.hasStaticShape())
+      return failure();
+    if (outType.getRank() != 3 || in0Type.getRank() != 3 ||
+        in1Type.getRank() != 3)
+      return failure();
+
+    int bigIdx, smallIdx;
+    if (in0Type.getShape() == outType.getShape()) {
+      bigIdx = 0;
+      smallIdx = 1;
+    } else if (in1Type.getShape() == outType.getShape()) {
+      bigIdx = 1;
+      smallIdx = 0;
+    } else {
+      return failure();
+    }
+
+    bool forward = (aIdx == bigIdx && bIdx == smallIdx);
+    bool swapped = (aIdx == smallIdx && bIdx == bigIdx);
+    if (!forward && !swapped)
+      return failure();
+    if (swapped && *bin != BinOp::Add && *bin != BinOp::Mul)
+      return failure();
+
+    auto maps = op.getIndexingMapsArray();
+    if (maps.size() != 3)
+      return failure();
+    auto ctx = op.getContext();
+    AffineExpr d0 = getAffineDimExpr(0, ctx);
+    AffineExpr d1 = getAffineDimExpr(1, ctx);
+    AffineExpr d2 = getAffineDimExpr(2, ctx);
+    auto isId3 = [&](AffineMap m) {
+      return m.getNumDims() == 3 && m.getNumResults() == 3 &&
+             m.getResult(0) == d0 && m.getResult(1) == d1 &&
+             m.getResult(2) == d2;
+    };
+    if (!isId3(maps[bigIdx]) || !isId3(maps[2]))
+      return failure();
+
+    auto smallType = mlir::cast<MemRefType>(op.getInputs()[smallIdx].getType());
+    bool colBroadcast = false;
+    if (isId3(maps[smallIdx])) {
+      colBroadcast = false;
+    } else if (maps[smallIdx].getNumDims() == 3 &&
+               maps[smallIdx].getNumResults() == 3 &&
+               maps[smallIdx].getResult(0) == d0 &&
+               maps[smallIdx].getResult(1) == d1) {
+      auto zero = dyn_cast<AffineConstantExpr>(maps[smallIdx].getResult(2));
+      if (!zero || zero.getValue() != 0)
+        return failure();
+      colBroadcast = true;
+      if (smallType.getShape()[2] != 1)
+        return failure();
+    } else {
+      return failure();
+    }
+
+    Location loc = op.getLoc();
+    Value bigDDR = toDDR(rewriter, loc, op.getInputs()[bigIdx]);
+    Value smallDDR = toDDR(rewriter, loc, op.getInputs()[smallIdx]);
+    Value outDDR = toDDR(rewriter, loc, op.getOutputs()[0]);
+
+    const int64_t batch = outType.getShape()[0];
+    const int64_t rows = outType.getShape()[1];
+    const int64_t cols = outType.getShape()[2];
+    BinOp kind = *bin;
+
+    for (int64_t b = 0; b < batch; ++b) {
+      Value bIdxVal = arith::ConstantIndexOp::create(rewriter, loc, b);
+      Value bigTile = makeDdrTile(rewriter, loc, bigDDR, bIdxVal,
+                                  rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(0), rows, cols);
+      Value smallTile = makeDdrTile(rewriter, loc, smallDDR, bIdxVal,
+                                    rewriter.getIndexAttr(0),
+                                    rewriter.getIndexAttr(0), rows,
+                                    colBroadcast ? 1 : cols);
+      Value outTile = makeDdrTile(rewriter, loc, outDDR, bIdxVal,
+                                  rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(0), rows, cols);
+      emitEwiseDdr(rewriter, loc, bigTile, smallTile, outTile,
+                   [&](Value lhs, Value rhs, Value dst) {
+                     switch (kind) {
+                     case BinOp::Add:
+                       EwiseAddOp::create(rewriter, loc, lhs, rhs, dst);
+                       break;
+                     case BinOp::Sub:
+                       EwiseSubOp::create(rewriter, loc, lhs, rhs, dst);
+                       break;
+                     case BinOp::Mul:
+                       EwiseMulOp::create(rewriter, loc, lhs, rhs, dst);
+                       break;
+                     case BinOp::Div:
+                       EwiseDivOp::create(rewriter, loc, lhs, rhs, dst);
+                       break;
+                     }
+                   });
+    }
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateEwiseLowering(RewritePatternSet &patterns) {
@@ -235,8 +387,8 @@ void populateEwiseLowering(RewritePatternSet &patterns) {
       .add<EwiseLowering<linalg::AddOp, EwiseAddOp>,
            EwiseLowering<linalg::SubOp, EwiseSubOp>,
            EwiseLowering<linalg::MulOp, EwiseMulOp>,
-           EwiseLowering<linalg::DivOp, EwiseDivOp>, EwiseBroadcastLowering>(
-          patterns.getContext());
+           EwiseLowering<linalg::DivOp, EwiseDivOp>, EwiseBroadcastLowering,
+           BatchedEwiseLowering>(patterns.getContext());
 }
 
 } // namespace mlir::eclipse

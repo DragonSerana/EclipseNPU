@@ -64,6 +64,9 @@ def parse_args():
         action="store_true",
         help="ATTENTION 对拍：Q 走 a、K/V/mask 走 --attn-k/--attn-v/--attn-mask",
     )
+    ap.add_argument("--attention-multi", action="store_true")
+    ap.add_argument("--heads", type=int, default=2)
+    ap.add_argument("--kv-heads", type=int, default=1)
     ap.add_argument("--attn-k", default=None)
     ap.add_argument("--attn-v", default=None)
     ap.add_argument("--attn-mask", default=None)
@@ -138,8 +141,6 @@ def act_ulp(c_bits, g_bits):
 def attention_reference(Q, K, V, mask):
     """参考：torch fp16 的运算链（QK^T -> +mask -> softmax -> PV）；无 torch 时用 fp32 模拟。"""
     if HAS_TORCH:
-        import torch
-
         q = torch.from_numpy(Q)
         k = torch.from_numpy(K)
         v = torch.from_numpy(V)
@@ -162,7 +163,57 @@ def main():
         raise SystemExit("--act 与 --ewise 不能同时用")
 
     A = np.fromfile(a.a, dtype=np.float16)
-    C = np.fromfile(a.c, dtype=np.float16).reshape(a.M, a.N)
+    C_raw = np.fromfile(a.c, dtype=np.float16)
+    C = (C_raw.reshape(a.heads, a.M, a.N) if a.attention_multi
+         else C_raw.reshape(a.M, a.N))
+
+    if a.attention_multi:
+        if not (a.attn_k and a.attn_v and a.attn_mask):
+            raise SystemExit("--attention-multi 需要 --attn-k/--attn-v/--attn-mask")
+        H, KV, S, D = a.heads, a.kv_heads, a.M, a.N
+        Q = A.reshape(H, S, D)
+        K = np.fromfile(a.attn_k, dtype=np.float16).reshape(KV, S, D)
+        V = np.fromfile(a.attn_v, dtype=np.float16).reshape(KV, S, D)
+        mask = np.fromfile(a.attn_mask, dtype=np.float16).reshape(H, S, S)
+        G = np.zeros((H, S, D), dtype=np.float16)
+        if HAS_TORCH:
+            qt = torch.from_numpy(Q)
+            kt = torch.from_numpy(K)
+            vt = torch.from_numpy(V)
+            mt = torch.from_numpy(mask)
+            for h in range(H):
+                kv = h // (H // KV)
+                s = (qt[h] @ kt[kv].T) + mt[h]
+                p = torch.softmax(s.float(), dim=-1).half()
+                G[h] = (p.float() @ vt[kv].float()).half().numpy()
+        else:
+            Qf = Q.astype(np.float32)
+            Kf = K.astype(np.float32)
+            Vf = V.astype(np.float32)
+            for h in range(H):
+                kv = h // (H // KV)
+                s = (Qf[h] @ Kf[kv].T).astype(np.float16).astype(np.float32)
+                s = s + mask[h].astype(np.float32)
+                e = np.exp(s - s.max(1, keepdims=True))
+                p = (e / e.sum(1, keepdims=True)).astype(np.float16)
+                G[h] = (p.astype(np.float32) @ Vf[kv]).astype(np.float16)
+        Cf, Gf = C.astype(np.float32), G.astype(np.float32)
+        denom = np.linalg.norm(Cf) * np.linalg.norm(Gf)
+        cos = float(np.dot(Cf.ravel(), Gf.ravel()) / denom) if denom > 0 else 0.0
+        err = (
+            float(np.abs(Cf - Gf).max() / np.abs(Gf).max())
+            if np.abs(Gf).max() > 0
+            else 0.0
+        )
+        ok = (cos >= a.cos_tol) and (err < a.err_tol)
+        if a.quiet:
+            print(f"cosine={cos:.6f} err={err:.3e} {'PASS' if ok else 'FAIL'}")
+        else:
+            print("golden: torch fp16 多头链（GQA: kv = head // (H/KV)）")
+            print(f"cosine = {cos:.6f}  (tol {a.cos_tol})")
+            print(f"max rel err = {err:.3e}  (tol {a.err_tol})")
+            print("PASS" if ok else "FAIL")
+        return 0 if ok else 1
 
     if a.attention:
         if not (a.attn_k and a.attn_v and a.attn_mask):

@@ -82,10 +82,13 @@ done：每层的标准是"cycle 能手算 + 波形与手算一致 + 歧义清单
    **causal mask 必须带**：预生成 `[128,128]` fp16 掩码（上三角 −inf、其余 0）放 DDR，加在 REDUCE MAX 之前，成本一条 `EWISE_ADD`（读 32KB ≈ 1040 拍）。不带 mask 的对拍对象就不是 Qwen 的 prefill。
    两遍 softmax（先减行 max 再除和）是数值必需，不是优化：`exp` 输入超过 ~11 就 fp16 inf。
    交付：手写 golden（`tests/golden/attention.easm`）+ 编译器版，两版对拍 torch fp16；容差开工时写进 `docs/spec/accuracy.md`。
-4. **多头 / GQA 的 lowering（H3.3 收尾，明确不推 H3.5）——未开工**：14 个 Q 头对 2 个 KV 头，`kv_head = q_head / 7`。补法是把 attention 链扩到 3D：`linalg.batch_matmul`（或带 batch 维的 generic matmul）+ 3D 的 reduce/ewise/act。**具体的坎**（2026-12 摸底）：①`Eclipse_SRAMMemRef` 是 2D，`eclipse.act`/`eclipse.reduce` 的 operand 都只收 2D；②`DmaEmit` 的地址算术假设 DDR 基址是 2D packed 的，batch 维要先把 3D 切出 2D 视图（rank-reduced subview）再算偏移；③GQA 的 7:1 广播在 linalg 里没有具名 op，得用带 batch 广播的 generic。工作量估计 1–2 天 + 3 个 lit。**不能推到 H3.5**：那头还有 RoPE、KV cache 写入、权重转换、层内 SRAM 编排，挤在一起出问题难归因。H3.5 只使用、不再造。
+4. **多头 / GQA 的 lowering（H3.3 收尾，明确不推 H3.5）——✅ 已完成（2026-12）**：侦察结论：`linalg.batch_matmul` 现在表现为**合法化失败**（不是崩溃），所以第一步加 pattern 即可，不用先修 `DmaEmit`；真正的可能崩点在"3D 基址切 2D 视图"那一步（`DmaEmit` 的地址算术目前假设 2D packed 基址）。
+   **已完成（2026-12）**：`linalg.batch_matmul` 的 lowering（batch 维外面一个 `scf.for`，每个 batch 把 3D DDR 视图切成 2D rank-reduced subview，复用原来的 K 分块），`DmaEmit` 改成按 packed stride 算线性偏移（同时支持 2D/3D 基址），`[4,32,16]×[4,16,32]` 与 numpy 逐位一致，lit `batch_matmul_lowering.mlir`。
+   **全部落地**：①3D 的 reduce/ewise/act（每个 lowering 里 batch 维一个循环，每 batch 一个 head 的 2D tile）；②4 个 iterator 的 generic matmul（batch + 可选 transB + rhs 的 batch 下标可以是 `d0 floordiv g`，即 GQA 广播）；③`kv_head = q_head/g` 就用这个 floordiv 表达，不需要新 op；④多头 e2e `tests/e2e/attention_multihead_128.mlir`（2 Q 头 / 1 KV 头）：对拍 torch **cos 0.999997 / err 7.7e-4**，cycle 54832，hazard ok，lit `attention_multihead_lowering.mlir`。
+   **顺带修的一个真问题**：SRAM 分配器原来是纯 bump，链式算子的中间 buffer 永不回收，多头 attention 直接报 out of SRAM。改成了**按 dealloc 回收的 free-list**，并且加了保护——elide-copies 会把消费者重定向到生产者的 SRAM buffer、留下"dealloc 之后还有 use"的值，这种不回收（否则会被后面的 alloc 复用踩数据）。这是"内存规划"这条线的第一块，真正的区间分配仍等 v0.3 的资源时间线。14 个 Q 头对 2 个 KV 头，`kv_head = q_head / 7`。补法是把 attention 链扩到 3D：`linalg.batch_matmul`（或带 batch 维的 generic matmul）+ 3D 的 reduce/ewise/act。**具体的坎**（2026-12 摸底）：①`Eclipse_SRAMMemRef` 是 2D，`eclipse.act`/`eclipse.reduce` 的 operand 都只收 2D；②`DmaEmit` 的地址算术假设 DDR 基址是 2D packed 的，batch 维要先把 3D 切出 2D 视图（rank-reduced subview）再算偏移；③GQA 的 7:1 广播在 linalg 里没有具名 op，得用带 batch 广播的 generic。工作量估计 1–2 天 + 3 个 lit。**不能推到 H3.5**：那头还有 RoPE、KV cache 写入、权重转换、层内 SRAM 编排，挤在一起出问题难归因。H3.5 只使用、不再造。
 5. 每个算子：两版都过 hazard 检查器 + cycle 报告 + 编译器版 ≥ 手写版的 90%（同样调度下应该接近 100%，留 10% 是给调度差异的余量）。
 
-做完的标志：三个算子两版对拍全过（attention 带 mask）、性能线达标、多头/GQA 的 lowering 有雏形（每个 head 一条 MATMUL 的循环）。
+做完的标志：三个算子两版对拍全过（attention 带 mask）✅、多头/GQA 的 lowering ✅；**性能线未达标**（attention 编译器版 85.6% 于手写 golden，差值拆解见 `docs/spec/accuracy.md`，是调度不是 cmodel）。
 
 ### H3.4 收尾（0.5–1 周）
 
@@ -113,7 +116,7 @@ done：每层的标准是"cycle 能手算 + 波形与手算一致 + 歧义清单
 
 ## 5. 记到 H3.5 门口的事
 
-1. **matmul 的 N 分块**：现在 `rhs` tile 是整 N、`dst` 是整块 `[M,N]` 驻 SRAM。N=896（down_proj）占 224KB 放得下，N=4864（up/gate）要 1.24MB，超 512KB。H3.5 之前必须加 N 循环，有了它才谈得上"lhs 跨 N-tile 驻留"（同一个 lhs tile 被 N 个 tile 共用、只 load 一次）。
+1. **matmul 的 N 分块**：现在 `rhs` tile 是整 N、`dst` 是整块 `[M,N]` 驻 SRAM。N=896（down_proj）占 224KB 放得下，N=4864（up/gate）要 1.24MB，超 512KB。H3.5 之前必须加 N 循环，有了它才谈得上"lhs 跨 N-tile 驻留"（同一个 lhs tile 被 N 个 tile 共用、只 load 一次）。**tileM/tileN/tileK 要一起按 SRAM 预算定**（`M*tileN + M*tileK + tileK*tileN` ≤ 512KB，且 tileK≤1024、16 对齐），别只补 N、K 还写死 16；这个预算在**串行模型**下是保守下界，排流水后要换成"任意时刻存活 buffer 之和"（见 roadmap 的模拟器演进，v0.3 上资源时间线时替换）。
 2. **DDR 静态布局**：`EclipseAllocate` 给每个函数参数、每块输出固定加 `0x10000`（64KB），不看实际大小；`eclipse-run` 写输入也按同样步长。超过 64KB 的 tensor 会互相覆盖——down_proj 的 B 是 8.7MB，现在根本跑不了。H2 的"固定三参数 ABI 先写死"到这里到期。
 3. **M 分块**：M 固定，decode 的 M=1 也按整块发，和下面第 6 条的 wave quantization 是同一笔账。
 4. **linalg 侧的转置**：`transA/transB` 只在 `eclipse.matmul`/emit/cmodel 有，conversion 只注册了 `linalg::MatmulOp`。attention 的 `QK^T` 要么在 linalg 先插 `linalg.transpose`，要么补一个认转置形式的 pattern。

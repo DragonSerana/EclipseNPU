@@ -14,15 +14,10 @@ namespace mlir::eclipse {
 
 namespace {
 
-/// 把 src/dst 的 DDR 视图各搬一块进 SRAM，跑一条带 kind 的 ACT，再搬回。
-LogicalResult lowerAct(Operation *op, PatternRewriter &rewriter, Value src,
-                       Value dst, ActKind kind) {
-  Location loc = op->getLoc();
-
-  Value srcDDR = toDDR(rewriter, loc, src);
-  Value dstDDR = toDDR(rewriter, loc, dst);
-
-  auto dstType = mlir::cast<MemRefType>(dst.getType());
+/// 2D 的 ACT 本体：srcDDR/dstDDR 已经是 DDR 视图。
+void lowerActDdr(Location loc, PatternRewriter &rewriter, Value srcDDR,
+                 Value dstDDR, ActKind kind) {
+  auto dstType = mlir::cast<MemRefType>(dstDDR.getType());
   auto tileType = MemRefType::get(dstType.getShape(), dstType.getElementType());
 
   Value srcSram = memref::AllocOp::create(rewriter, loc, tileType);
@@ -36,12 +31,18 @@ LogicalResult lowerAct(Operation *op, PatternRewriter &rewriter, Value src,
 
   SyncOp::create(rewriter, loc);
   DmaStoreOp::create(rewriter, loc, dstSram, dstDDR);
-  // store 之后要 fence：DMA 是异步的，后续 op 可能立刻来读这块 DDR
   SyncOp::create(rewriter, loc);
 
   memref::DeallocOp::create(rewriter, loc, dstSram);
   memref::DeallocOp::create(rewriter, loc, srcSram);
+}
 
+/// 把 src/dst 的 DDR 视图各搬一块进 SRAM，跑一条带 kind 的 ACT，再搬回。
+LogicalResult lowerAct(Operation *op, PatternRewriter &rewriter, Value src,
+                       Value dst, ActKind kind) {
+  Location loc = op->getLoc();
+  lowerActDdr(loc, rewriter, toDDR(rewriter, loc, src),
+              toDDR(rewriter, loc, dst), kind);
   rewriter.eraseOp(op);
   return success();
 }
@@ -55,6 +56,34 @@ public:
 
   LogicalResult matchAndRewrite(LinalgOpTy op,
                                 PatternRewriter &rewriter) const override {
+    auto srcType = mlir::dyn_cast<MemRefType>(op.getInputs()[0].getType());
+    if (!srcType)
+      return failure();
+    Location loc = op.getLoc();
+
+    // 3D：逐 batch 发一条 ACT（[B,M,N] → 每 batch 一个 [M,N] tile）
+    if (srcType.getRank() == 3) {
+      if (!srcType.hasStaticShape())
+        return failure();
+      Value srcDDR = toDDR(rewriter, loc, op.getInputs()[0]);
+      Value dstDDR = toDDR(rewriter, loc, op.getOutputs()[0]);
+      const int64_t batch = srcType.getShape()[0];
+      const int64_t rows = srcType.getShape()[1];
+      const int64_t cols = srcType.getShape()[2];
+      for (int64_t b = 0; b < batch; ++b) {
+        Value bIdx = arith::ConstantIndexOp::create(rewriter, loc, b);
+        Value srcTile = makeDdrTile(rewriter, loc, srcDDR, bIdx,
+                                    rewriter.getIndexAttr(0),
+                                    rewriter.getIndexAttr(0), rows, cols);
+        Value dstTile = makeDdrTile(rewriter, loc, dstDDR, bIdx,
+                                    rewriter.getIndexAttr(0),
+                                    rewriter.getIndexAttr(0), rows, cols);
+        lowerActDdr(loc, rewriter, srcTile, dstTile, kind_);
+      }
+      rewriter.eraseOp(op);
+      return success();
+    }
+
     return lowerAct(op, rewriter, op.getInputs()[0], op.getOutputs()[0], kind_);
   }
 

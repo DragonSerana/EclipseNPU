@@ -72,6 +72,30 @@ LogicalResult lowerReduce(Operation *op, PatternRewriter &rewriter, Value src,
   return success();
 }
 
+/// 2D 的归约本体：srcDDR/dstDDR 已经是 DDR 视图（[rows,cols] / [rows,1]）。
+LogicalResult lowerReduceDdr(Location loc, PatternRewriter &rewriter, Value srcDDR,
+                             Value dstDDR, ReduceKind kind) {
+  auto srcType = mlir::cast<MemRefType>(srcDDR.getType());
+  auto dstType = mlir::cast<MemRefType>(dstDDR.getType());
+  auto srcTileType = MemRefType::get(srcType.getShape(), srcType.getElementType());
+  auto dstTileType = MemRefType::get(dstType.getShape(), dstType.getElementType());
+
+  Value srcSram = memref::AllocOp::create(rewriter, loc, srcTileType);
+  Value dstSram = memref::AllocOp::create(rewriter, loc, dstTileType);
+
+  DmaLoadOp::create(rewriter, loc, srcDDR, srcSram);
+  SyncOp::create(rewriter, loc);
+  ReduceOp::create(rewriter, loc, srcSram, dstSram, Value(),
+                   ReduceKindAttr::get(rewriter.getContext(), kind));
+  SyncOp::create(rewriter, loc);
+  DmaStoreOp::create(rewriter, loc, dstSram, dstDDR);
+  SyncOp::create(rewriter, loc);
+
+  memref::DeallocOp::create(rewriter, loc, dstSram);
+  memref::DeallocOp::create(rewriter, loc, srcSram);
+  return success();
+}
+
 /// 从 combiner body 认 kind。in 是输入元素，out 是累加器。
 std::optional<ReduceKind> matchReduceBody(Block *body, Value in, Value out) {
   Operation *root = body->getTerminator()->getOperand(0).getDefiningOp();
@@ -260,12 +284,87 @@ public:
   }
 };
 
+/// 3D 归约：[B,M,N] -> [B,M,1]，逐 batch 发一条 REDUCE（每 batch 一个 head）。
+///   iterators = [parallel(batch), parallel, reduction]
+///   maps      = [(d0,d1,d2)->(d0,d1,d2), (d0,d1,d2)->(d0,d1,0)]
+class BatchedReduceLowering : public OpRewritePattern<linalg::GenericOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(linalg::GenericOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getInputs().size() != 1 || op.getOutputs().size() != 1)
+      return failure();
+
+    auto iterators = op.getIteratorTypesArray();
+    if (iterators.size() != 3 ||
+        iterators[0] != utils::IteratorType::parallel ||
+        iterators[1] != utils::IteratorType::parallel ||
+        iterators[2] != utils::IteratorType::reduction)
+      return failure();
+
+    auto maps = op.getIndexingMapsArray();
+    if (maps.size() != 2)
+      return failure();
+    auto ctx = op.getContext();
+    AffineExpr d0 = getAffineDimExpr(0, ctx);
+    AffineExpr d1 = getAffineDimExpr(1, ctx);
+    AffineExpr d2 = getAffineDimExpr(2, ctx);
+    if (maps[0].getNumResults() != 3 || maps[0].getResult(0) != d0 ||
+        maps[0].getResult(1) != d1 || maps[0].getResult(2) != d2)
+      return failure();
+    if (maps[1].getNumResults() != 3 || maps[1].getResult(0) != d0 ||
+        maps[1].getResult(1) != d1)
+      return failure();
+    auto zero = dyn_cast<AffineConstantExpr>(maps[1].getResult(2));
+    if (!zero || zero.getValue() != 0)
+      return failure();
+
+    auto srcType = mlir::dyn_cast<MemRefType>(op.getInputs()[0].getType());
+    auto dstType = mlir::dyn_cast<MemRefType>(op.getOutputs()[0].getType());
+    if (!srcType || !dstType || srcType.getRank() != 3 ||
+        dstType.getRank() != 3)
+      return failure();
+    if (!srcType.hasStaticShape() || !dstType.hasStaticShape())
+      return failure();
+
+    Block *body = op.getBody();
+    std::optional<ReduceKind> kind =
+        matchReduceBody(body, body->getArgument(0), body->getArgument(1));
+    if (!kind)
+      return failure();
+
+    Location loc = op.getLoc();
+    Value srcDDR = toDDR(rewriter, loc, op.getInputs()[0]);
+    Value dstDDR = toDDR(rewriter, loc, op.getOutputs()[0]);
+    const int64_t batch = srcType.getShape()[0];
+    const int64_t rows = srcType.getShape()[1];
+    const int64_t cols = srcType.getShape()[2];
+
+    for (int64_t b = 0; b < batch; ++b) {
+      Value bIdx = arith::ConstantIndexOp::create(rewriter, loc, b);
+      Value srcTile = makeDdrTile(rewriter, loc, srcDDR, bIdx,
+                                  rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(0), rows, cols);
+      Value dstTile = makeDdrTile(rewriter, loc, dstDDR, bIdx,
+                                  rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(0), rows, 1);
+      if (failed(lowerReduceDdr(loc, rewriter, srcTile, dstTile, *kind)))
+        return failure();
+    }
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateReduceLowering(RewritePatternSet &patterns) {
   MLIRContext *context = patterns.getContext();
   patterns.add<GenericReduceLowering>(context);
   patterns.add<NamedReduceLowering>(context);
+  patterns.add<BatchedReduceLowering>(context);
 }
 
 } // namespace mlir::eclipse

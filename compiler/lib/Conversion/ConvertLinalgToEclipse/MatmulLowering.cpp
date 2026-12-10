@@ -18,21 +18,23 @@ namespace {
 
 /// lhs [M,K]，rhs 按 transB 取 [K,N] 或 [N,K]，dst [M,N]。
 /// K 按 tileK 切成 scf.for，首块 acc=false 其余 acc=true，dst tile 驻留 SRAM。
-LogicalResult lowerMatmulTiles(Operation *op, PatternRewriter &rewriter,
-                               Value lhs, Value rhs, Value dst, bool transB) {
-  Location loc = op->getLoc();
+/// batch 非空时三个 root 都是 3D（[B, ...]），每个 batch 单独走一遍 K 分块。
+LogicalResult buildMatmulTiles(Location loc, PatternRewriter &rewriter,
+                               Value lhsDDR, Value rhsDDR, Value dstDDR,
+                               bool transB, Value lhsBatch, Value rhsBatch,
+                               Value dstBatch) {
+  auto lhsType = mlir::cast<MemRefType>(lhsDDR.getType());
+  auto rhsType = mlir::cast<MemRefType>(rhsDDR.getType());
+  auto dstType = mlir::cast<MemRefType>(dstDDR.getType());
 
-  Value lhsDDR = toDDR(rewriter, loc, lhs);
-  Value rhsDDR = toDDR(rewriter, loc, rhs);
-  Value dstDDR = toDDR(rewriter, loc, dst);
+  const size_t skip = lhsBatch ? 1 : 0;
+  auto lhsShape = lhsType.getShape().drop_front(skip);
+  auto rhsShape = rhsType.getShape().drop_front(skip);
+  auto dstShape = dstType.getShape().drop_front(skip);
 
-  auto lhsType = mlir::cast<MemRefType>(lhs.getType());
-  auto rhsType = mlir::cast<MemRefType>(rhs.getType());
-  auto dstType = mlir::cast<MemRefType>(dst.getType());
-
-  const int64_t m = lhsType.getShape()[0];
-  const int64_t k = lhsType.getShape()[1];
-  const int64_t n = transB ? rhsType.getShape()[0] : rhsType.getShape()[1];
+  const int64_t m = lhsShape[0];
+  const int64_t k = lhsShape[1];
+  const int64_t n = transB ? rhsShape[0] : rhsShape[1];
 
   if (k % tileK != 0)
     return failure();
@@ -48,40 +50,26 @@ LogicalResult lowerMatmulTiles(Operation *op, PatternRewriter &rewriter,
   Value rhsSram = memref::AllocOp::create(rewriter, loc, rhsTileType);
   Value dstSram = memref::AllocOp::create(rewriter, loc, dstTileType);
 
-  // 剥离首块：首块不放进 scf.for，也不累加，避免 SRAM 里的垃圾值
-  SmallVector<OpFoldResult> offsets0Lhs = {rewriter.getIndexAttr(0),
-                                           rewriter.getIndexAttr(0)};
-  SmallVector<OpFoldResult> sizes0Lhs = {rewriter.getIndexAttr(m),
-                                         rewriter.getIndexAttr(tileK)};
-  SmallVector<OpFoldResult> strides2 = {rewriter.getIndexAttr(1),
-                                        rewriter.getIndexAttr(1)};
+  auto emitTile = [&](Value ik, bool accumulate) {
+    Value rhsTile =
+        transB ? makeDdrTile(rewriter, loc, rhsDDR, rhsBatch,
+                             rewriter.getIndexAttr(0), ik, n, tileK)
+               : makeDdrTile(rewriter, loc, rhsDDR, rhsBatch, ik,
+                             rewriter.getIndexAttr(0), tileK, n);
+    Value lhsTile = makeDdrTile(rewriter, loc, lhsDDR, lhsBatch,
+                                rewriter.getIndexAttr(0), ik, m, tileK);
 
-  Value sub0Lhs = memref::SubViewOp::create(rewriter, loc, lhsDDR, offsets0Lhs,
-                                            sizes0Lhs, strides2);
+    DmaLoadOp::create(rewriter, loc, lhsTile, lhsSram);
+    DmaLoadOp::create(rewriter, loc, rhsTile, rhsSram);
+    SyncOp::create(rewriter, loc);
 
-  SmallVector<OpFoldResult> offsets0Rhs =
-      transB ? SmallVector<OpFoldResult>{rewriter.getIndexAttr(0),
-                                         rewriter.getIndexAttr(0)}
-             : SmallVector<OpFoldResult>{rewriter.getIndexAttr(0),
-                                         rewriter.getIndexAttr(0)};
-  SmallVector<OpFoldResult> sizes0Rhs =
-      transB ? SmallVector<OpFoldResult>{rewriter.getIndexAttr(n),
-                                         rewriter.getIndexAttr(tileK)}
-             : SmallVector<OpFoldResult>{rewriter.getIndexAttr(tileK),
-                                         rewriter.getIndexAttr(n)};
+    MatmulOp::create(rewriter, loc, lhsSram, rhsSram, dstSram,
+                     rewriter.getBoolAttr(accumulate), rewriter.getBoolAttr(false),
+                     rewriter.getBoolAttr(transB));
+    SyncOp::create(rewriter, loc);
+  };
 
-  Value sub0Rhs = memref::SubViewOp::create(rewriter, loc, rhsDDR, offsets0Rhs,
-                                            sizes0Rhs, strides2);
-
-  DmaLoadOp::create(rewriter, loc, sub0Lhs, lhsSram);
-  DmaLoadOp::create(rewriter, loc, sub0Rhs, rhsSram);
-  SyncOp::create(rewriter, loc);
-
-  MatmulOp::create(rewriter, loc, lhsSram, rhsSram, dstSram,
-                   rewriter.getBoolAttr(false), rewriter.getBoolAttr(false),
-                   rewriter.getBoolAttr(transB));
-  SyncOp::create(rewriter, loc);
-
+  emitTile(arith::ConstantIndexOp::create(rewriter, loc, 0), false);
 
   if (tile > 1) {
     Value lb = arith::ConstantIndexOp::create(rewriter, loc, 1);
@@ -96,47 +84,24 @@ LogicalResult lowerMatmulTiles(Operation *op, PatternRewriter &rewriter,
       Value iv = forOp.getInductionVar();
       Value tkc = arith::ConstantIndexOp::create(rewriter, loc, tileK);
       Value ik = arith::MulIOp::create(rewriter, loc, iv, tkc);
-
-      SmallVector<OpFoldResult> offsetsLhs = {rewriter.getIndexAttr(0), ik};
-      SmallVector<OpFoldResult> sizesLhs = {rewriter.getIndexAttr(m),
-                                            rewriter.getIndexAttr(tileK)};
-      SmallVector<OpFoldResult> strides2 = {rewriter.getIndexAttr(1),
-                                            rewriter.getIndexAttr(1)};
-
-      Value lhsDDRTile = memref::SubViewOp::create(rewriter, loc, lhsDDR,
-                                                   offsetsLhs, sizesLhs, strides2);
-
-      SmallVector<OpFoldResult> offsetsRhs =
-          transB ? SmallVector<OpFoldResult>{rewriter.getIndexAttr(0), ik}
-                 : SmallVector<OpFoldResult>{ik, rewriter.getIndexAttr(0)};
-      SmallVector<OpFoldResult> sizesRhs =
-          transB ? SmallVector<OpFoldResult>{rewriter.getIndexAttr(n),
-                                             rewriter.getIndexAttr(tileK)}
-                 : SmallVector<OpFoldResult>{rewriter.getIndexAttr(tileK),
-                                             rewriter.getIndexAttr(n)};
-
-      Value rhsDDRTile = memref::SubViewOp::create(rewriter, loc, rhsDDR,
-                                                   offsetsRhs, sizesRhs, strides2);
-
-      DmaLoadOp::create(rewriter, loc, lhsDDRTile, lhsSram);
-      DmaLoadOp::create(rewriter, loc, rhsDDRTile, rhsSram);
-      SyncOp::create(rewriter, loc);
-
-      MatmulOp::create(rewriter, loc, lhsSram, rhsSram, dstSram,
-                       rewriter.getBoolAttr(true), rewriter.getBoolAttr(false),
-                       rewriter.getBoolAttr(transB));
-      SyncOp::create(rewriter, loc);
+      emitTile(ik, true);
     }
   }
 
-  DmaStoreOp::create(rewriter, loc, dstSram, dstDDR);
+  if (dstBatch) {
+    Value dstTile = makeDdrTile(rewriter, loc, dstDDR, dstBatch,
+                                rewriter.getIndexAttr(0), rewriter.getIndexAttr(0),
+                                m, n);
+    DmaStoreOp::create(rewriter, loc, dstSram, dstTile);
+  } else {
+    DmaStoreOp::create(rewriter, loc, dstSram, dstDDR);
+  }
   SyncOp::create(rewriter, loc);
 
   memref::DeallocOp::create(rewriter, loc, dstSram);
   memref::DeallocOp::create(rewriter, loc, rhsSram);
   memref::DeallocOp::create(rewriter, loc, lhsSram);
 
-  rewriter.eraseOp(op);
   return success();
 }
 
@@ -146,8 +111,63 @@ public:
 
   LogicalResult matchAndRewrite(linalg::MatmulOp op,
                                 PatternRewriter &rewriter) const override {
-    return lowerMatmulTiles(op, rewriter, op.getInputs()[0], op.getInputs()[1],
-                            op.getOutputs()[0], /*transB=*/false);
+    Location loc = op.getLoc();
+    Value lhs = toDDR(rewriter, loc, op.getInputs()[0]);
+    Value rhs = toDDR(rewriter, loc, op.getInputs()[1]);
+    Value dst = toDDR(rewriter, loc, op.getOutputs()[0]);
+
+    if (failed(buildMatmulTiles(loc, rewriter, lhs, rhs, dst, /*transB=*/false,
+                                Value(), Value(), Value())))
+      return failure();
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+/// linalg.batch_matmul：ISA 没有 batch，逐个 batch 发一遍 MATMUL（K 分块照旧）。
+/// batch 维在外层 scf.for，每个 batch 把 3D DDR 视图切成 2D rank-reduced subview。
+class BatchMatmulLowering : public OpRewritePattern<linalg::BatchMatmulOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(linalg::BatchMatmulOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getInputs().size() != 2 || op.getOutputs().size() != 1)
+      return failure();
+
+    auto lhsType = mlir::dyn_cast<MemRefType>(op.getInputs()[0].getType());
+    auto rhsType = mlir::dyn_cast<MemRefType>(op.getInputs()[1].getType());
+    auto dstType = mlir::dyn_cast<MemRefType>(op.getOutputs()[0].getType());
+    if (!lhsType || !rhsType || !dstType)
+      return failure();
+    if (lhsType.getRank() != 3 || rhsType.getRank() != 3 || dstType.getRank() != 3)
+      return failure();
+    if (!lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
+        !dstType.hasStaticShape())
+      return failure();
+
+    Location loc = op.getLoc();
+    Value lhsDDR = toDDR(rewriter, loc, op.getInputs()[0]);
+    Value rhsDDR = toDDR(rewriter, loc, op.getInputs()[1]);
+    Value dstDDR = toDDR(rewriter, loc, op.getOutputs()[0]);
+
+    const int64_t batchSize = lhsType.getShape()[0];
+    Value lb = arith::ConstantIndexOp::create(rewriter, loc, 0);
+    Value ub = arith::ConstantIndexOp::create(rewriter, loc, batchSize);
+    Value step = arith::ConstantIndexOp::create(rewriter, loc, 1);
+    auto forOp = scf::ForOp::create(rewriter, loc, lb, ub, step);
+
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(forOp.getBody());
+      Value iv = forOp.getInductionVar();
+      if (failed(buildMatmulTiles(loc, rewriter, lhsDDR, rhsDDR, dstDDR,
+                                  /*transB=*/false, iv, iv, iv)))
+        return failure();
+    }
+
+    rewriter.eraseOp(op);
+    return success();
   }
 };
 
@@ -182,17 +202,14 @@ public:
     AffineExpr d1 = getAffineDimExpr(1, ctx);
     AffineExpr d2 = getAffineDimExpr(2, ctx);
 
-    // 输出必须是 [M,N]：下标 (d0,d2)
     if (maps[2].getNumResults() != 2 || maps[2].getResult(0) != d0 ||
         maps[2].getResult(1) != d2)
       return failure();
 
-    // lhs 必须是 [M,K]：下标 (d0,d1)
     if (maps[0].getNumResults() != 2 || maps[0].getResult(0) != d0 ||
         maps[0].getResult(1) != d1)
       return failure();
 
-    // rhs 要么 [K,N] 下标 (d1,d2)，要么 [N,K] 下标 (d2,d1)
     bool transB = false;
     if (maps[1].getNumResults() == 2 && maps[1].getResult(0) == d1 &&
         maps[1].getResult(1) == d2) {
@@ -221,8 +238,149 @@ public:
     if (!pair)
       return failure();
 
-    return lowerMatmulTiles(op, rewriter, op.getInputs()[0], op.getInputs()[1],
-                            op.getOutputs()[0], transB);
+    Location loc = op.getLoc();
+    Value lhs = toDDR(rewriter, loc, op.getInputs()[0]);
+    Value rhs = toDDR(rewriter, loc, op.getInputs()[1]);
+    Value dst = toDDR(rewriter, loc, op.getOutputs()[0]);
+    if (failed(buildMatmulTiles(loc, rewriter, lhs, rhs, dst, transB, Value(),
+                                Value(), Value())))
+      return failure();
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+/// 多头 attention 用的 batched matmul：batch 维 + 可选的 GQA 广播。
+///   iterators = [parallel(batch), parallel(M), parallel(N), reduction(K)]
+///   maps      = [(d0,d1,d2,d3)->(d0,d1,d3),
+///                (d0,d1,d2,d3)->(d0 // g, d2, d3)（QK^T：K 按 [kv,n,k] 存，transB）
+///             或 (d0,d1,d2,d3)->(d0 // g, d3, d2)（PV：V 按 [kv,k,n] 存），
+///                (d0,d1,d2,d3)->(d0,d1,d2)]
+/// g = Q 头数 / KV 头数（Qwen 是 14/2 = 7）。g=1 时退化成普通 batch matmul。
+class BatchedGenericMatmulLowering : public OpRewritePattern<linalg::GenericOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(linalg::GenericOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getInputs().size() != 2 || op.getOutputs().size() != 1)
+      return failure();
+
+    auto iterators = op.getIteratorTypesArray();
+    if (iterators.size() != 4 ||
+        iterators[0] != utils::IteratorType::parallel ||
+        iterators[1] != utils::IteratorType::parallel ||
+        iterators[2] != utils::IteratorType::parallel ||
+        iterators[3] != utils::IteratorType::reduction)
+      return failure();
+
+    auto maps = op.getIndexingMapsArray();
+    if (maps.size() != 3)
+      return failure();
+
+    auto ctx = op.getContext();
+    AffineExpr d0 = getAffineDimExpr(0, ctx);
+    AffineExpr d1 = getAffineDimExpr(1, ctx);
+    AffineExpr d2 = getAffineDimExpr(2, ctx);
+    AffineExpr d3 = getAffineDimExpr(3, ctx);
+
+    if (maps[0].getNumResults() != 3 || maps[0].getResult(0) != d0 ||
+        maps[0].getResult(1) != d1 || maps[0].getResult(2) != d3)
+      return failure();
+    if (maps[2].getNumResults() != 3 || maps[2].getResult(0) != d0 ||
+        maps[2].getResult(1) != d1 || maps[2].getResult(2) != d2)
+      return failure();
+
+    // rhs 的 batch 维：d0，或者 d0 floordiv g（GQA 广播）
+    AffineExpr rhsBatch = maps[1].getResult(0);
+    int64_t group = 1;
+    bool hasFloor = false;
+    if (auto bin = dyn_cast<AffineBinaryOpExpr>(rhsBatch)) {
+      if (bin.getKind() == AffineExprKind::FloorDiv) {
+        auto cst = dyn_cast<AffineConstantExpr>(bin.getRHS());
+        auto dim = dyn_cast<AffineDimExpr>(bin.getLHS());
+        if (!cst || !dim || dim.getPosition() != 0 || cst.getValue() <= 0)
+          return failure();
+        group = cst.getValue();
+        hasFloor = true;
+      } else {
+        return failure();
+      }
+    } else if (rhsBatch != d0) {
+      return failure();
+    }
+
+    // rhs 是 [K,N] 布局（下标 (d3,d2)）→ 不转置；[N,K] 布局（下标 (d2,d3)）→ transB。
+    bool transB = false;
+    if (maps[1].getNumResults() != 3)
+      return failure();
+    if (maps[1].getResult(1) == d3 && maps[1].getResult(2) == d2) {
+      transB = false;
+    } else if (maps[1].getResult(1) == d2 && maps[1].getResult(2) == d3) {
+      transB = true;
+    } else {
+      return failure();
+    }
+
+    auto lhsType = mlir::dyn_cast<MemRefType>(op.getInputs()[0].getType());
+    auto rhsType = mlir::dyn_cast<MemRefType>(op.getInputs()[1].getType());
+    auto dstType = mlir::dyn_cast<MemRefType>(op.getOutputs()[0].getType());
+    if (!lhsType || !rhsType || !dstType)
+      return failure();
+    if (lhsType.getRank() != 3 || rhsType.getRank() != 3 ||
+        dstType.getRank() != 3)
+      return failure();
+    if (!lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
+        !dstType.hasStaticShape())
+      return failure();
+    const int64_t batchSize = lhsType.getShape()[0];
+    if (dstType.getShape()[0] != batchSize)
+      return failure();
+    if (rhsType.getShape()[0] != batchSize / group)
+      return failure();
+
+    Block *body = op.getBody();
+    Value lhsArg = body->getArgument(0);
+    Value rhsArg = body->getArgument(1);
+    Value accArg = body->getArgument(2);
+    Operation *root = body->getTerminator()->getOperand(0).getDefiningOp();
+    auto add = root ? dyn_cast<arith::AddFOp>(root) : nullptr;
+    if (!add)
+      return failure();
+    Value other = (add.getLhs() == accArg) ? add.getRhs() : add.getLhs();
+    auto mul = other.getDefiningOp<arith::MulFOp>();
+    if (!mul)
+      return failure();
+    const bool pair = (mul.getLhs() == lhsArg && mul.getRhs() == rhsArg) ||
+                      (mul.getLhs() == rhsArg && mul.getRhs() == lhsArg);
+    if (!pair)
+      return failure();
+
+    Location loc = op.getLoc();
+    Value lhsDDR = toDDR(rewriter, loc, op.getInputs()[0]);
+    Value rhsDDR = toDDR(rewriter, loc, op.getInputs()[1]);
+    Value dstDDR = toDDR(rewriter, loc, op.getOutputs()[0]);
+
+    Value lb = arith::ConstantIndexOp::create(rewriter, loc, 0);
+    Value ub = arith::ConstantIndexOp::create(rewriter, loc, batchSize);
+    Value step = arith::ConstantIndexOp::create(rewriter, loc, 1);
+    auto forOp = scf::ForOp::create(rewriter, loc, lb, ub, step);
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(forOp.getBody());
+      Value iv = forOp.getInductionVar();
+      Value rhsBatch = iv;
+      if (hasFloor) {
+        Value g = arith::ConstantIndexOp::create(rewriter, loc, group);
+        rhsBatch = arith::FloorDivSIOp::create(rewriter, loc, iv, g);
+      }
+      if (failed(buildMatmulTiles(loc, rewriter, lhsDDR, rhsDDR, dstDDR, transB,
+                                  iv, rhsBatch, iv)))
+        return failure();
+    }
+
+    rewriter.eraseOp(op);
+    return success();
   }
 };
 
@@ -231,7 +389,9 @@ public:
 void populateMatmulLowering(RewritePatternSet &patterns) {
   MLIRContext *context = patterns.getContext();
   patterns.add<MatmulLowering>(context);
+  patterns.add<BatchMatmulLowering>(context);
   patterns.add<GenericMatmulLowering>(context);
+  patterns.add<BatchedGenericMatmulLowering>(context);
 }
 
 } // namespace mlir::eclipse

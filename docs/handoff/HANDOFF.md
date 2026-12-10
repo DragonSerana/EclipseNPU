@@ -17,13 +17,13 @@
 - 用户反复强调过的原话：「你和我说目标是什么，然后我实现，你在看问题」。
 - 结论要**回填文档**（spec / plan / notes），这是本项目的一等制度。
 
-## 2. 验证过的基线（2026-12-09 实跑，全绿）
+## 2. 验证过的基线（2026-12-10 实跑，全绿）
 
 | 命令 | 结果 |
 | --- | --- |
-| `ninja -C build check-eclipse` | **24/24 PASS**（lit） |
+| `ninja -C build check-eclipse` | **26/26 PASS**（lit） |
 | `ninja -C build check-golden` | `total = 11536`，no hazards；外加 argmax golden（值逐位、索引零错）与 attention golden（cos 0.999996，**PASS**） |
-| `ninja -C build check-accuracy` | **ALL PASS**（30 个 e2e 用例，含 argmax / attention） |
+| `ninja -C build check-accuracy` | **ALL PASS**（31 个 e2e 用例，含 argmax / attention / 多头 GQA） |
 
 **改动文档后先跑这三条**，别把基线弄脏。`11536` 是 H1 的历史基线，**必须永远可复现**。
 
@@ -39,21 +39,19 @@
 | reduce（max / sum / square_sum） | ✅ |
 | argmax | ✅ 双输出（值 + i32 索引）、linalg 认 cmp/select 形状、golden + 编译器两版对拍 |
 | attention | ✅ 单头 + causal mask：linalg 8-op 链（`QK^T` 用 transB，未物理转置）、golden + 编译器两版对拍 torch；编译器版 85.6% 于 golden（未到 90%，差值拆解见 `accuracy.md`） |
-| 多头/GQA | ❌ **← 下一步**：attention 链要扩到 3D（batched matmul + 3D reduce/ewise/act），坎见 `h3-plan §2.3` 第 4 条 |
+| 多头/GQA | ✅ 3D 链（reduce/ewise/act 逐 head）+ `d0 floordiv g` 的 KV 广播 + 2 头/1 KV e2e（cos 0.999997）；顺带把 SRAM 分配器从 bump 改成带生命周期保护的 free-list |
 
-## 4. 下一步任务：多头/GQA（attention 的 3D 扩展）
+## 4. 下一步任务：H3.4 收尾 + matmul 的两笔硬账
 
-单头 attention 已完成（见 §3 表与下面"落地结果"）。下一步是把链扩到 14 Q 头 / 2 KV 头：
+H3.3 的三个算子（matmul / reduce+argmax / attention）全部打通，多头/GQA 也在 2026-12 收尾。
+接下来的顺序：
 
-1. **batched matmul**：`linalg.batch_matmul` 加 pattern（ISA 没有 batch，lowering 就是一个
-   `scf.for` + 每头一次 MATMUL）；QK^T 的转置形式要带 batch 维（4 个 iterator）。
-2. **3D softmax**：`Eclipse_SRAMMemRef` 只收 2D，reduce/ewise/act 都得先能处理 `[B,M,N]`
-   （按 batch 切 2D rank-reduced subview，或给 op 加 batch 维）。
-3. **GQA 广播**：`kv_head = q_head/7` 在 linalg 里没有具名 op，要写带 batch 广播的 generic。
-4. `DmaEmit` 的地址算术目前假设 2D packed 基址，batch 维的偏移要一起改。
-
-这一步**别推到 H3.5**（那头还有 RoPE/KV cache/权重转换，挤在一起出问题难归因）。
-背景与决策见 `h3-plan §2.3` 第 4 条。
+1. **H3.4 收尾（0.5–1 周）**：cycle 报告（分算子 MAC/DMA 利用率；attention 的 85.6% 差值要在这里
+   用 `tileK` 实验量一遍）、ops-audit 定稿、CI 绿、给 H3.5 留移交注记。
+2. **matmul 的两笔硬账（H3.5 前置，越早越好）**：N 分块 + DDR 静态布局。没有 N 分块，
+   up/gate（N=4864）和 lm_head（N=151936）跑不了；DDR 现在是固定 64KB 步长，>64KB 的 tensor
+   会互相覆盖（down_proj 的 B 是 8.7MB）。这两条见 `h3-plan §5` 第 1、2 条。
+3. 然后才是 **H3.5 单 decoder layer 端到端**（RoPE、KV cache、QKV/O 投影、残差、层内 SRAM 编排）。
 
 ### attention 的落地结果（✅ 已完成，2026-12）
 
@@ -65,6 +63,15 @@
 - **`DmaEmit` 要剥 `memref.cast`**：scf.for 展开后 subview 的静态 offset 被 cast 成动态 offset，
   cast 折不掉，原来直接 `llvm_unreachable`。
 - **`tileK=16` 写死**是 85.6% 的主因之一（ISA 的 MATMUL 一条能做 K≤1024）。
+
+多头/GQA（2026-12 收尾）又踩了三个：
+- **GQA 广播**：`kv_head = q_head // g` 直接写进 rhs 的 affine map（`d0 floordiv g`），
+  4D generic matmul 的 lowering 里把 rhs 的 batch 用 `arith.floordivsi` 算出来，展开后即常量。
+  不需要新 op，也不受 `linalg.batch_matmul` "batch 必须相等"的限制。
+- **3D 的 op 要逐 head 展开**：`eclipse.reduce`/`act`/`elementwise` 都只收 2D，每个 lowering
+  加一层 batch 循环、每 batch 切 2D tile（SRAM 一次也只放得下一个 head 的 `[128,128]`）。
+- **SRAM 分配器原来纯 bump**：多头链直接 out of SRAM。改成 free-list + 生命周期保护——
+  dealloc 之后还有 use 的（elide-copies 造成的）不回收。
 
 ### 以下是 argmax 的旧计划（✅ 已完成，留档）
 

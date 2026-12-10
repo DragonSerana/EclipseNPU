@@ -66,6 +66,13 @@ def parse_args():
         help="ATTENTION 模式：Q/K/V[M,N]（Q 已乘 0.125）+ causal mask[M,M]",
     )
     ap.add_argument(
+        "--attention-multi",
+        action="store_true",
+        help="多头 ATTENTION：Q[H,M,N]、K/V[KV,M,N]（Q 已乘 0.125）+ mask[H,M,M]",
+    )
+    ap.add_argument("--heads", type=int, default=2)
+    ap.add_argument("--kv-heads", type=int, default=1)
+    ap.add_argument(
         "--reduce",
         choices=["sum", "square_sum", "max", "argmax"],
         default=None,
@@ -103,6 +110,18 @@ def main():
         A = act_values(a.act, a.M * a.N, rng).astype(np.float16).reshape(a.M, a.N)
         A.tofile(os.path.join(a.out_dir, "a.raw"))
         print(f"wrote {os.path.join(a.out_dir, 'a.raw')} ({A.shape}) act={a.act}")
+        return
+
+    if a.attention_multi:
+        shape = (a.M, a.N)
+        q = (rng.standard_normal((a.heads,) + shape) * 0.125).astype(np.float16)
+        k = rng.standard_normal((a.kv_heads,) + shape).astype(np.float16)
+        v = rng.standard_normal((a.kv_heads,) + shape).astype(np.float16)
+        mask = np.triu(np.full((a.M, a.M), -np.inf), k=1).astype(np.float16)
+        mask = np.broadcast_to(mask, (a.heads, a.M, a.M)).copy()
+        for name, arr in (("q", q), ("k", k), ("v", v), ("mask", mask)):
+            arr.tofile(os.path.join(a.out_dir, f"{name}.raw"))
+        print(f"wrote {a.out_dir} (q {q.shape}, k/v {k.shape}, mask {mask.shape}) attention-multi")
         return
 
     if a.attention:
