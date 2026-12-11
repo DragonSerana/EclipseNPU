@@ -16,6 +16,40 @@ namespace mlir::eclipse {
 
 namespace {
 
+/// SRAM 里留给 matmul 三块 tile 的预算（512KB 的 3/4，留一点给链上其它 buffer）。
+constexpr int64_t kMatmulSramBudgetBytes = 384 * 1024;
+
+struct TilePlan {
+  int64_t tileN;
+  int64_t tileK;
+};
+
+/// 定 (tileN, tileK)：
+///   1) tileK 取最小 16，把 tileN 放到最大（N 越细，feature 被重读的次数越多）；
+///   2) 在这个 tileN 下把 tileK 尽量放大（跨块累加次数和描述符数量都少）；
+///   3) tileK 必须整除 K（现在的 K 分解不支持尾块）。
+TilePlan planMatmulTiles(int64_t M, int64_t N, int64_t K, int64_t elemBytes) {
+  const int64_t budget = kMatmulSramBudgetBytes / elemBytes;
+  const int64_t minTileK = 16;
+  auto fits = [&](int64_t tn, int64_t tk) {
+    return M * tn + M * tk + tk * tn <= budget;
+  };
+
+  int64_t maxTileN = (budget - M * minTileK) / (M + minTileK);
+  int64_t tileN = std::min(N, maxTileN / 16 * 16);
+  if (tileN < 1)
+    tileN = 1;
+
+  int64_t tileK = minTileK;
+  for (int64_t tk = std::min<int64_t>(K, 1024); tk >= minTileK; tk -= 16) {
+    if (K % tk != 0 || !fits(tileN, tk))
+      continue;
+    tileK = tk;
+    break;
+  }
+  return {tileN, tileK};
+}
+
 /// lhs [M,K]，rhs 按 transB 取 [K,N] 或 [N,K]，dst [M,N]。
 /// K 按 tileK 切成 scf.for，首块 acc=false 其余 acc=true，dst tile 驻留 SRAM。
 /// batch 非空时三个 root 都是 3D（[B, ...]），每个 batch 单独走一遍 K 分块。
@@ -35,72 +69,83 @@ LogicalResult buildMatmulTiles(Location loc, PatternRewriter &rewriter,
   const int64_t m = lhsShape[0];
   const int64_t k = lhsShape[1];
   const int64_t n = transB ? rhsShape[0] : rhsShape[1];
+  const int64_t elemBytes = lhsType.getElementTypeBitWidth() / 8;
 
+  const TilePlan plan = planMatmulTiles(m, n, k, elemBytes);
+  const int64_t tileN = plan.tileN;
+  const int64_t tileK = plan.tileK;
   if (k % tileK != 0)
     return failure();
 
-  auto elemTy = lhsType.getElementType();
-  auto lhsTileType = MemRefType::get({m, tileK}, elemTy);
-  auto rhsTileType = transB ? MemRefType::get({n, tileK}, rhsType.getElementType())
-                            : MemRefType::get({tileK, n}, rhsType.getElementType());
-  auto dstTileType = MemRefType::get({m, n}, dstType.getElementType());
+  const int64_t kTiles = k / tileK;
+  auto lhsTileType = MemRefType::get({m, tileK}, lhsType.getElementType());
 
-  const int64_t tile = k / tileK;
-  Value lhsSram = memref::AllocOp::create(rewriter, loc, lhsTileType);
-  Value rhsSram = memref::AllocOp::create(rewriter, loc, rhsTileType);
-  Value dstSram = memref::AllocOp::create(rewriter, loc, dstTileType);
+  for (int64_t n0 = 0; n0 < n; n0 += tileN) {
+    const int64_t nCur = std::min(tileN, n - n0);
+    auto rhsTileType =
+        transB ? MemRefType::get({nCur, tileK}, rhsType.getElementType())
+               : MemRefType::get({tileK, nCur}, rhsType.getElementType());
+    auto dstTileType = MemRefType::get({m, nCur}, dstType.getElementType());
 
-  auto emitTile = [&](Value ik, bool accumulate) {
-    Value rhsTile =
-        transB ? makeDdrTile(rewriter, loc, rhsDDR, rhsBatch,
-                             rewriter.getIndexAttr(0), ik, n, tileK)
-               : makeDdrTile(rewriter, loc, rhsDDR, rhsBatch, ik,
-                             rewriter.getIndexAttr(0), tileK, n);
-    Value lhsTile = makeDdrTile(rewriter, loc, lhsDDR, lhsBatch,
-                                rewriter.getIndexAttr(0), ik, m, tileK);
+    Value lhsSram = memref::AllocOp::create(rewriter, loc, lhsTileType);
+    Value rhsSram = memref::AllocOp::create(rewriter, loc, rhsTileType);
+    Value dstSram = memref::AllocOp::create(rewriter, loc, dstTileType);
 
-    DmaLoadOp::create(rewriter, loc, lhsTile, lhsSram);
-    DmaLoadOp::create(rewriter, loc, rhsTile, rhsSram);
-    SyncOp::create(rewriter, loc);
+    auto emitTile = [&](Value ik, bool accumulate) {
+      // rhs 按 [K,N] 存时 tile 是 (ik, n0) 大小 (tileK, nCur)；
+      // 按 [N,K] 存（transB）时是 (n0, ik) 大小 (nCur, tileK)
+      Value rhsTile =
+          transB ? makeDdrTile(rewriter, loc, rhsDDR, rhsBatch,
+                               rewriter.getIndexAttr(n0), ik, nCur, tileK)
+                 : makeDdrTile(rewriter, loc, rhsDDR, rhsBatch, ik,
+                               rewriter.getIndexAttr(n0), tileK, nCur);
+      Value lhsTile = makeDdrTile(rewriter, loc, lhsDDR, lhsBatch,
+                                  rewriter.getIndexAttr(0), ik, m, tileK);
 
-    MatmulOp::create(rewriter, loc, lhsSram, rhsSram, dstSram,
-                     rewriter.getBoolAttr(accumulate), rewriter.getBoolAttr(false),
-                     rewriter.getBoolAttr(transB));
-    SyncOp::create(rewriter, loc);
-  };
+      DmaLoadOp::create(rewriter, loc, lhsTile, lhsSram);
+      DmaLoadOp::create(rewriter, loc, rhsTile, rhsSram);
+      SyncOp::create(rewriter, loc);
 
-  emitTile(arith::ConstantIndexOp::create(rewriter, loc, 0), false);
+      MatmulOp::create(rewriter, loc, lhsSram, rhsSram, dstSram,
+                       rewriter.getBoolAttr(accumulate),
+                       rewriter.getBoolAttr(false),
+                       rewriter.getBoolAttr(transB));
+      SyncOp::create(rewriter, loc);
+    };
 
-  if (tile > 1) {
-    Value lb = arith::ConstantIndexOp::create(rewriter, loc, 1);
-    Value ub = arith::ConstantIndexOp::create(rewriter, loc, tile);
-    Value step = arith::ConstantIndexOp::create(rewriter, loc, 1);
-
-    auto forOp = scf::ForOp::create(rewriter, loc, lb, ub, step);
-    {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(forOp.getBody());
-
-      Value iv = forOp.getInductionVar();
-      Value tkc = arith::ConstantIndexOp::create(rewriter, loc, tileK);
-      Value ik = arith::MulIOp::create(rewriter, loc, iv, tkc);
-      emitTile(ik, true);
+    if (kTiles == 1) {
+      emitTile(arith::ConstantIndexOp::create(rewriter, loc, 0), false);
+    } else {
+      emitTile(arith::ConstantIndexOp::create(rewriter, loc, 0), false);
+      Value lb = arith::ConstantIndexOp::create(rewriter, loc, 1);
+      Value ub = arith::ConstantIndexOp::create(rewriter, loc, kTiles);
+      Value step = arith::ConstantIndexOp::create(rewriter, loc, 1);
+      auto forOp = scf::ForOp::create(rewriter, loc, lb, ub, step);
+      {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(forOp.getBody());
+        Value iv = forOp.getInductionVar();
+        Value tkc = arith::ConstantIndexOp::create(rewriter, loc, tileK);
+        Value ik = arith::MulIOp::create(rewriter, loc, iv, tkc);
+        emitTile(ik, true);
+      }
     }
-  }
 
-  if (dstBatch) {
-    Value dstTile = makeDdrTile(rewriter, loc, dstDDR, dstBatch,
-                                rewriter.getIndexAttr(0), rewriter.getIndexAttr(0),
-                                m, n);
-    DmaStoreOp::create(rewriter, loc, dstSram, dstTile);
-  } else {
-    DmaStoreOp::create(rewriter, loc, dstSram, dstDDR);
-  }
-  SyncOp::create(rewriter, loc);
+    // 整块 store 走原路径（subview 会让 elide-copies 认不出 store→load 的往返）
+    if (!dstBatch && n0 == 0 && nCur == n) {
+      DmaStoreOp::create(rewriter, loc, dstSram, dstDDR);
+    } else {
+      Value dstTile = makeDdrTile(rewriter, loc, dstDDR, dstBatch,
+                                  rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(n0), m, nCur);
+      DmaStoreOp::create(rewriter, loc, dstSram, dstTile);
+    }
+    SyncOp::create(rewriter, loc);
 
-  memref::DeallocOp::create(rewriter, loc, dstSram);
-  memref::DeallocOp::create(rewriter, loc, rhsSram);
-  memref::DeallocOp::create(rewriter, loc, lhsSram);
+    memref::DeallocOp::create(rewriter, loc, dstSram);
+    memref::DeallocOp::create(rewriter, loc, rhsSram);
+    memref::DeallocOp::create(rewriter, loc, lhsSram);
+  }
 
   return success();
 }

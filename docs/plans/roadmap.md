@@ -13,6 +13,10 @@
 
 > v0.10 变更（2026-12）：**H3.3 argmax 完成**——linalg 的双输出 generic（`linalg.index` + `cmpf`/`select`）被认成 `REDUCE kind=argmax`，索引走独立的 i32 SRAM 缓冲并在指令后随 DMA_STORE 写回（`cols=2*count`），手写 golden（`tests/golden/argmax.easm`）与编译器版两版都对拍 numpy，值逐位一致、索引零错。主线当前位置：H3.3 三个算子全部打通（attention 单头 + causal mask 完成，两版对拍过；编译器版 85.6% 于手写 golden，未到 90% 判据，差值拆解见 accuracy.md）。H3.3 收尾的多头/GQA 也已完成（2026-12：3D 链 + `kv_head = q_head floordiv g` 广播 + 2 头/1 KV 头 e2e，cos 0.999997；SRAM 分配器从纯 bump 改成带生命周期保护的 free-list）。**同时核对清了一笔旧账**：matmul 的"三维 tiling"实际只做了 K 一维，N/M 分块、lhs 跨 N-tile 驻留、linalg 侧转置、DDR 静态布局、K 不整除 16 的诊断五条记进 `h3-plan §5`，是 H3.5 的前置。
 
+> v0.11 变更（2026-12）：**H3.4 收尾完成**——① 新增 `tools/cycle_report.py` + `docs/notes/cycle-report-h3.md`，把 31 个 e2e case 拆成 MAC/DMA/向量三个引擎的时间账（结论：除 matmul 外全是内存受限；attention 单头的并行上限 2.04×、多头 1.68×，ewise/act 只有 1.04–1.25×）；② `ops-audit §8` 逐条给 ISA v0.2 一个"落了没有/证据在哪"的定稿表，并点出唯一"用上了但还不够"的 **SILU 编译器识别**；③ CI 定稿（Docker 镜像 tag = pin commit，`scripts/run-tests.sh` 跑三关），`ci-pin.md` 的"待定"全部补实；④ 新增 `docs/notes/design/h3.5-handoff.md`（能复用的资产、四件硬前置、七条集成风险）。**H3 到此收口**，下一步是 matmul 的两笔硬账（N 分块 + DDR 静态布局）再进 H3.5。
+
+> v0.12 变更（2026-12）：**H3.3 留下的两笔 matmul 硬账清掉**——① DDR 布局改成按实际大小前进（>64KB 的 tensor 不再互相覆盖），多头 attention e2e 升到真 Qwen 的 **14 头 / 2 KV 头**；② matmul 的 N 分块 + tile 尺寸按 SRAM 预算推（`planMatmulTiles`），`up_proj` 全形状 4 个 N tile、`down_proj` 全形状 e2e 通过（H3.3 的 matmul 验收终于交掉）。attention 编译器版因此从 85.6% 升到 **87.3%** 于手写 golden。下一步：`ACT=SILU` 的编译器识别（SwiGLU 必需）→ H3.5。
+
 ## 指导原则
 
 核心技能锚点：MLIR lowering 栈（linalg / transform / memref / scf）、tiling 与调度、roofline 分析、ISA 协同设计、HIP/CK 算子调优。

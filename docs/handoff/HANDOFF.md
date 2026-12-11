@@ -21,9 +21,10 @@
 
 | 命令 | 结果 |
 | --- | --- |
-| `ninja -C build check-eclipse` | **26/26 PASS**（lit） |
+| `ninja -C build check-eclipse` | **27/27 PASS**（lit） |
 | `ninja -C build check-golden` | `total = 11536`，no hazards；外加 argmax golden（值逐位、索引零错）与 attention golden（cos 0.999996，**PASS**） |
-| `ninja -C build check-accuracy` | **ALL PASS**（31 个 e2e 用例，含 argmax / attention / 多头 GQA） |
+| `ninja -C build check-accuracy` | **ALL PASS**（32 个 e2e 用例，含 argmax / attention / 多头 GQA / down_proj 全形状） |
+| `ninja -C build cycle-report` | 分引擎时间账（31 case）；报告在 `docs/notes/cycle-report-h3.md` |
 
 **改动文档后先跑这三条**，别把基线弄脏。`11536` 是 H1 的历史基线，**必须永远可复现**。
 
@@ -31,27 +32,27 @@
 
 - **H1 ✅**：ISA v0.1 + cmodel + cycle 模型
 - **H2 ✅**：linalg → Eclipse 编译链 + lit + e2e + CI
-- **H3 进行中**，ISA v0.2 已冻结；当前在 **H3.3 三算子**：
+- **H3 ✅ 收口（2026-12）**：H3.1 审计、H3.2 ISA v0.2、H3.3 三算子（matmul / reduce+argmax / attention 单头+多头）、H3.4 收尾（cycle 报告 / ops-audit 定稿 / CI / H3.5 移交注记）全部完成。下一站 H3.5 单 decoder layer：
 
 | 算子 | 状态 |
 | --- | --- |
-| matmul | ⚠️ **只做了 K 分块**（tileK=16 + accumulate 接力、dst 驻 SRAM）。N/M 分块、lhs 跨 N-tile 驻留、linalg 侧转置、DDR 静态布局、K 不整除会崩——五条欠账见 `h3-plan §5` |
+| matmul | ✅ K+N 分块（tile 尺寸按 SRAM 预算推）+ DMA transB + tile 尺寸自适应。**还欠**：M 分块（decode）、lhs 跨 N-tile 驻留（要整个 C 驻 SRAM）、K 不整除的精确诊断 |
 | reduce（max / sum / square_sum） | ✅ |
 | argmax | ✅ 双输出（值 + i32 索引）、linalg 认 cmp/select 形状、golden + 编译器两版对拍 |
 | attention | ✅ 单头 + causal mask：linalg 8-op 链（`QK^T` 用 transB，未物理转置）、golden + 编译器两版对拍 torch；编译器版 85.6% 于 golden（未到 90%，差值拆解见 `accuracy.md`） |
 | 多头/GQA | ✅ 3D 链（reduce/ewise/act 逐 head）+ `d0 floordiv g` 的 KV 广播 + 2 头/1 KV e2e（cos 0.999997）；顺带把 SRAM 分配器从 bump 改成带生命周期保护的 free-list |
 
-## 4. 下一步任务：H3.4 收尾 + matmul 的两笔硬账
+## 4. 下一步任务：matmul 的两笔硬账 → H3.5
 
 H3.3 的三个算子（matmul / reduce+argmax / attention）全部打通，多头/GQA 也在 2026-12 收尾。
 接下来的顺序：
 
-1. **H3.4 收尾（0.5–1 周）**：cycle 报告（分算子 MAC/DMA 利用率；attention 的 85.6% 差值要在这里
-   用 `tileK` 实验量一遍）、ops-audit 定稿、CI 绿、给 H3.5 留移交注记。
-2. **matmul 的两笔硬账（H3.5 前置，越早越好）**：N 分块 + DDR 静态布局。没有 N 分块，
-   up/gate（N=4864）和 lm_head（N=151936）跑不了；DDR 现在是固定 64KB 步长，>64KB 的 tensor
-   会互相覆盖（down_proj 的 B 是 8.7MB）。这两条见 `h3-plan §5` 第 1、2 条。
-3. 然后才是 **H3.5 单 decoder layer 端到端**（RoPE、KV cache、QKV/O 投影、残差、层内 SRAM 编排）。
+1. ~~matmul 的两笔硬账~~（2026-12 已完成：DDR 布局按大小前进、N 分块 + tile 预算；
+   down_proj 全形状 e2e 通过，多头 e2e 升到 14/2）。
+2. **`ACT kind = SILU` 的编译器识别**：cmodel 有、lowering 没有，SwiGLU 需要（`ops-audit §8.2`）。
+3. 然后 **H3.5 单 decoder layer 端到端**：RoPE、KV cache、QKV/O 投影、残差、层内 SRAM 编排。
+   完整的风险清单和能复用的资产见 `docs/notes/design/h3.5-handoff.md`；
+   分引擎的时间账见 `docs/notes/cycle-report-h3.md`（`ninja -C build cycle-report`）。
 
 ### attention 的落地结果（✅ 已完成，2026-12）
 

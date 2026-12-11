@@ -126,6 +126,8 @@ int main(int argc, char **argv) {
 
   // 把输入 tensor 写进 DDR ABI 地址 DDR_ADDR+0x10000, +0x20000, ...（现为
   // 0x40010000, ...）
+  uint32_t inputAddr = DDR_ADDR + 0x10000;
+  constexpr uint32_t inputSlot = 0x10000;
   for (size_t i = 0; i < inputs.size(); ++i) {
     FILE *fp = std::fopen(inputs[i].c_str(), "rb");
     if (!fp) {
@@ -139,7 +141,11 @@ int main(int argc, char **argv) {
     std::vector<uint8_t> buf(size);
     std::fread(buf.data(), 1, size, fp);
     std::fclose(fp);
-    sim.writeDDR(DDR_ADDR + 0x10000 * (i + 1), buf.data(), buf.size());
+    sim.writeDDR(inputAddr, buf.data(), buf.size());
+    // 与 EclipseAllocate 的 ddrStepFor 同一规则：按大小向上取整到 64KB
+    uint32_t bytes = static_cast<uint32_t>(buf.size());
+    uint32_t rounded = (bytes + inputSlot - 1) / inputSlot * inputSlot;
+    inputAddr += std::max(rounded, inputSlot);
   }
 
   uint32_t outDdr = 0;

@@ -34,6 +34,8 @@ CASES = [
     {"name": "matmul_16",        "M": 16,  "N": 16,  "K": 16,  "op": "matmul", "bias": False, "relu": False},
     {"name": "matmul_add_16",    "M": 16,  "N": 16,  "K": 16,  "op": "matmul", "bias": True,  "relu": False},
     {"name": "matmul_add_relu_16", "M": 16, "N": 16,  "K": 16,  "op": "matmul", "bias": True,  "relu": True},
+    # H3.3 matmul 的验收：down_proj 全形状（K=4864 必须分块；N=896 的累加器 224KB 放得下）
+    {"name": "down_proj_128",    "M": 128, "N": 896, "K": 4864, "op": "matmul", "bias": False, "relu": False},
     {"name": "ewise_add_16",     "M": 16,  "N": 16,  "K": 1,   "op": "add",    "bias": False, "relu": False},
     {"name": "ewise_sub_16",     "M": 16,  "N": 16,  "K": 1,   "op": "sub",    "bias": False, "relu": False},
     {"name": "ewise_mul_16",     "M": 16,  "N": 16,  "K": 1,   "op": "mul",    "bias": False, "relu": False},
@@ -64,9 +66,9 @@ CASES = [
     {"name": "reduce_argmax_128",     "M": 128, "N": 1, "K": 512, "op": "reduce", "reduce": "argmax",     "bias": False, "relu": False},
     # 单头 attention：M=seq=128，N=head_dim=64，K 忽略；Q 已乘 0.125，mask 是 causal。
     {"name": "attention_128",         "M": 128, "N": 64, "K": 64, "op": "attention", "bias": False, "relu": False},
-    # 多头 + GQA（2 个 Q 头 / 1 个 KV 头），整条链 3D，lowering 逐 head 展开。
+    # 多头 + GQA（14 个 Q 头 / 2 个 KV 头 = 真 Qwen 形状），整条链 3D，lowering 逐 head 展开。
     {"name": "attention_multihead_128", "M": 128, "N": 64, "K": 64, "op": "attention_multi",
-     "heads": 2, "kv_heads": 1, "bias": False, "relu": False},
+     "heads": 14, "kv_heads": 2, "bias": False, "relu": False},
 ]
 
 

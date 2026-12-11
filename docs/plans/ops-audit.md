@@ -270,3 +270,34 @@
 | 权重流式带宽（LLM 推理是 memory-bound，权重 DMA 是主角）+ int8/W4 量化 | LLM 推理标配 | H4 roofline 出数字；int8 后置已记录 |
 | 大片上 SRAM | LLM 芯片 MB 级（Groq LPU 百 MB 级、TPU VMEM 几十 MB） | 512KB 靠 tiling 兜底——写进 roofline 叙事，是故事不是缺陷 |
 | 互联/多卡 | 规模化推理标配（NVLink/ethernet） | 远期可选项（roadmap 已记）；岗位 gap 用 DeepEP/NCCL 阅读线补 |
+
+## 8. v0.2 定稿（2026-12）：逐条兑现与延后
+
+ISA v0.2 冻结的每一条，到这里给一个"落了没有、证据在哪"的结论。以后改 ISA 先看这张表。
+
+### 8.1 已兑现
+
+| 变更 | 证据 |
+| --- | --- |
+| `ELEMENTWISE_SUB/MUL/DIV` + rhs 读模式（`rhsBlk`/`rhsStride`） | 四个 op + 广播 13 个 e2e case（row/col/blk）；`EwiseParam` 参数纯从 shape 推 |
+| `ACT kind = EXP/RSQRT` | e2e 0 ulp（金标准 = fp64 舍入到 fp16）；cycle 走 SFU 档 |
+| `MATMUL` 的 `transA/transB` | cmodel/emit 早就有；**编译器 2026-12 第一次生成 `transB=1`**（attention 的 `QKᵀ`，`GenericMatmulLowering`）。`transA` 的 linalg 形式仍未接 |
+| `REDUCE{MAX,SUM,SQUARE_SUM,ARGMAX}` | 前三个 ✅；ARGMAX 双输出（值 fp16 + 索引 u32）+ `linalg.index`/`cmpf`/`select` 双输出 generic 识别；golden 与编译器版对拍、值逐位、索引零错 |
+| `DDR` 扩到 2GB | `DDR_SIZE=0x80000000`，基址 `0x40000000` |
+| attention = 组合 pattern | 单头 + causal mask、多头 + GQA（`kv = q // g` 写进 affine map）；对拍 torch cos 0.999997 |
+
+### 8.2 已冻结、未实现（不阻塞 H4，按触发条件再做）
+
+| 项 | 状态 | 触发条件 |
+| --- | --- | --- |
+| `DMA_LOAD_ASYNC + WAIT tag` | 编码冻结，编译器/模拟器都不支持 | 模拟器升级到事件驱动（v0.3）时一起做——串行记账表达不了 overlap，先做没意义 |
+| fp32 ACC + MOVER | 未做 | 跨 K 块精度不够（现在实测 6.1e-4 < 1e-2，够用） |
+| GATHER（嵌入/间接寻址） | 未做 | 逐行 DMA 不够快，或者出现非连续访问 |
+| `ACT kind = SILU` | **cmodel ✅、编译器 ❌**（没有 `linalg.silu` 具名 op，需要按 generic 认 `x/(1+exp(-x))`） | H3.5 的 SwiGLU 之前必须补，否则 FFN 那一层编译不过 |
+| int8 / W4 量化 | 未做 | H4 的 roofline 出数字之后 |
+
+### 8.3 一句话小结
+
+v0.2 冻结的 op 集**没有一条是"设计了但用不上"的**：三算子（matmul / reduce+argmax / attention）
+把每一类指令都至少驱动了一次。反过来，唯一"用上了但还不够"的是 SILU——它是 FFN 的必需品，
+却还停在 cmodel 里，编译器认不出来。这条记进 H3.5 的移交注记。

@@ -31,3 +31,10 @@ add_custom_target(check-accuracy
   DEPENDS eclipse-opt eclipse-run
   USES_TERMINAL
 )
+
+# 分引擎的 cycle 报告（读 build/tests-data/*.easm，需要先跑过 check-accuracy）
+add_custom_target(cycle-report
+  COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/cycle_report.py
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  USES_TERMINAL
+)

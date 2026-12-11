@@ -116,8 +116,14 @@ done：每层的标准是"cycle 能手算 + 波形与手算一致 + 歧义清单
 
 ## 5. 记到 H3.5 门口的事
 
-1. **matmul 的 N 分块**：现在 `rhs` tile 是整 N、`dst` 是整块 `[M,N]` 驻 SRAM。N=896（down_proj）占 224KB 放得下，N=4864（up/gate）要 1.24MB，超 512KB。H3.5 之前必须加 N 循环，有了它才谈得上"lhs 跨 N-tile 驻留"（同一个 lhs tile 被 N 个 tile 共用、只 load 一次）。**tileM/tileN/tileK 要一起按 SRAM 预算定**（`M*tileN + M*tileK + tileK*tileN` ≤ 512KB，且 tileK≤1024、16 对齐），别只补 N、K 还写死 16；这个预算在**串行模型**下是保守下界，排流水后要换成"任意时刻存活 buffer 之和"（见 roadmap 的模拟器演进，v0.3 上资源时间线时替换）。
-2. **DDR 静态布局**：`EclipseAllocate` 给每个函数参数、每块输出固定加 `0x10000`（64KB），不看实际大小；`eclipse-run` 写输入也按同样步长。超过 64KB 的 tensor 会互相覆盖——down_proj 的 B 是 8.7MB，现在根本跑不了。H2 的"固定三参数 ABI 先写死"到这里到期。
+1. **matmul 的 N 分块——✅ 已完成（2026-12）**：tile 由 SRAM 预算推（`planMatmulTiles`：tileK 优先放大、
+   tileN 再放到最大，预算 384KB），N 外层分块 + 每块 K 累加；`up_proj` 全形状 `[128,896]×[896,4864]`
+   → tileN=1344 / tileK=16 / 4 个 N tile（lit `matmul_ntile.mlir`）；`down_proj` 全形状
+   `[128,4864]×[4864,896]` 作为 e2e 验收通过（cos 0.999984 / err 2.9e-3，cycle 2.50M）。
+   **lhs 跨 N-tile 驻留仍未做**（要整个 C 驻 SRAM 的循环顺序）。下面是当初的记录：现在 `rhs` tile 是整 N、`dst` 是整块 `[M,N]` 驻 SRAM。N=896（down_proj）占 224KB 放得下，N=4864（up/gate）要 1.24MB，超 512KB。H3.5 之前必须加 N 循环，有了它才谈得上"lhs 跨 N-tile 驻留"（同一个 lhs tile 被 N 个 tile 共用、只 load 一次）。**tileM/tileN/tileK 要一起按 SRAM 预算定**（`M*tileN + M*tileK + tileK*tileN` ≤ 512KB，且 tileK≤1024、16 对齐），别只补 N、K 还写死 16；这个预算在**串行模型**下是保守下界，排流水后要换成"任意时刻存活 buffer 之和"（见 roadmap 的模拟器演进，v0.3 上资源时间线时替换）。
+2. **DDR 静态布局——✅ 已完成（2026-12）**：`EclipseAllocate` 和 `eclipse-run` 两侧改成同一规则
+   （每块按实际大小向上取整到 64KB 前进），多头 e2e 因此升到真 Qwen 的 **14 Q 头 / 2 KV 头**
+   （cos 0.999997）。下面是当初的记录：`EclipseAllocate` 给每个函数参数、每块输出固定加 `0x10000`（64KB），不看实际大小；`eclipse-run` 写输入也按同样步长。超过 64KB 的 tensor 会互相覆盖——down_proj 的 B 是 8.7MB，现在根本跑不了。H2 的"固定三参数 ABI 先写死"到这里到期。
 3. **M 分块**：M 固定，decode 的 M=1 也按整块发，和下面第 6 条的 wave quantization 是同一笔账。
 4. **linalg 侧的转置**：`transA/transB` 只在 `eclipse.matmul`/emit/cmodel 有，conversion 只注册了 `linalg::MatmulOp`。attention 的 `QK^T` 要么在 linalg 先插 `linalg.transpose`，要么补一个认转置形式的 pattern。
 5. **K 不整除 16 会崩**：`MatmulLowering` 里是 `llvm_unreachable`，不是诊断。现有 shape（896/4864/64/128）都能整除 16，所以没炸过。

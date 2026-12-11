@@ -11,7 +11,7 @@
 // IR: eclipse.act {{.*}}kind = exp
 // IR: eclipse.reduce {{.*}}kind = sum
 // IR: eclipse.elementwise_div
-// IR: eclipse.matmul {{.*}}accumulate = false} : memref<32x16xf16>, memref<16x16xf16>
+// IR: eclipse.matmul {{.*}}accumulate = false}
 // EASM: MATMUL {{.*}}tb=1
 // EASM: ELEMENTWISE_ADD {{.*}}blk=32 stride=32
 // EASM: REDUCE {{.*}}kind=0

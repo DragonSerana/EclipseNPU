@@ -255,23 +255,20 @@ docs/notes/knowledge/microarch.md）。合同**不钉这个顺序**——钉死�
 实测（seed=0，`tools/accuracy_check.py --filter attention`）：
 `cos = 0.999995`，归一化 max rel err `4.96e-4`，约为容差的 1/20。
 
-### 性能线：实测 85.6%，**没达到 90% 的判据**
+### 性能线：实测 87.3%，**仍没达到 90% 的判据**
 
 | 版本 | cycle | 说明 |
 | --- | --- | --- |
 | 手写 golden（`tests/golden/attention.easm`） | 14296 | 中间量全留 SRAM；两个 MATMUL 各一条指令（K=64 / K=128） |
-| 编译器版（`tests/e2e/attention_128.mlir`） | 16696 | 逐 op lowering；K 固定按 `tileK=16` 切 |
+| 编译器版（`tests/e2e/attention_128.mlir`） | 16376 | 逐 op lowering；tile 由 SRAM 预算定（K=64 / K=128，各一条 MATMUL） |
 
-比值 `14296 / 16696 = 85.6%`，比 90% 的判据差 4.4 个点。差值拆开（约 2.4k 拍）：
+tile 规划落地后编译器版从 16696 降到 16376，比值 `14296 / 16376 = 87.3%`（原来 85.6%）。
+剩下的 2080 拍基本就是一项：
 
-- **K 固定切 16**：两个 matmul 各被切成 4 / 8 条指令，多出 5 条 DMA、10 个 SYNC、
-  更多描述符；ISA 的 MATMUL 本身支持 K≤1024，一条就能做完。约 0.3k 拍。
 - **Pn 必须落一次 DDR**：softmax 的输出被 PV 的 MATMUL 按 tile（列切片）读，
   `eclipse-elide-copies` 只能消"整块 store → 整块 load"的往返，切片的读消不掉；
-  store 32KB + 8 次 tile load ≈ 1.4k 拍。
-- 其余是两条指令链的零头。
+  store 32KB（1040）+ 8 次 tile load（1152）≈ 2192 拍。
 
-结论：这 4.4 个点的差距**不是 cmodel 或数值问题，是调度**——`tileK` 该按 SRAM 容量
-自适应（而不是写死 16），以及切片读需要融合才能消。两条都记进 H3.4 的 cycle 报告，
-H3.5 的 SRAM 编排阶段还。**不为了让判据好看去改 golden 的调度**：golden 是"手写能到多好"
-的规格书，不是"照着编译器写"的作业。
+结论：这 2.7 个点的差距**不是 cmodel 或数值问题，是融合**——切片的读只有"生产者留在 SRAM、
+消费者直接读"才能消，那是 H3.5 的 SRAM 编排。**不为了让判据好看去改 golden 的调度**：
+golden 是"手写能到多好"的规格书，不是"照着编译器写"的作业。

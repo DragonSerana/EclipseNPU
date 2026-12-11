@@ -21,6 +21,14 @@ namespace mlir::eclipse {
 
 namespace {
 
+/// DDR 每块之间按"实际大小向上取整到 ddrStride"前进；小于 stride 的仍占一格。
+/// 之前固定 stride，>64KB 的 tensor 会盖住下一块（down_proj 的 B 是 8.7MB）。
+uint32_t ddrStepFor(MemRefType type, uint32_t stride) {
+  uint64_t bytes = type.getNumElements() * type.getElementTypeBitWidth() / 8;
+  uint64_t rounded = (bytes + stride - 1) / stride * stride;
+  return static_cast<uint32_t>(std::max<uint64_t>(rounded, stride));
+}
+
 class EclipseAllocate : public impl::EclipseAllocateBase<EclipseAllocate> {
 public:
   using impl::EclipseAllocateBase<EclipseAllocate>::EclipseAllocateBase;
@@ -36,12 +44,13 @@ public:
     module.walk([&](func::FuncOp funcOp) {
       for (uint32_t i = 0; i < funcOp.getNumArguments(); i++) {
         auto argType = funcOp.getArgumentTypes()[i];
-        if (!mlir::dyn_cast<MemRefType>(argType))
+        auto memType = mlir::dyn_cast<MemRefType>(argType);
+        if (!memType)
           continue;
 
         auto addrAttr = builder_ctx.getI64IntegerAttr(curDdrAddr);
         funcOp.setArgAttr(i, "eclipse.ddr_addr", addrAttr);
-        curDdrAddr += ddrStride;
+        curDdrAddr += ddrStepFor(memType, ddrStride);
       }
 
       if (curDdrAddr >
@@ -196,7 +205,7 @@ public:
       } else {
         auto addrAttr = builder_ctx.getI64IntegerAttr(curDdrAddr);
         alloc->setAttr("eclipse.ddr_addr", addrAttr);
-        curDdrAddr += ddrStride;
+        curDdrAddr += ddrStepFor(memType, ddrStride);
       }
     }
   }

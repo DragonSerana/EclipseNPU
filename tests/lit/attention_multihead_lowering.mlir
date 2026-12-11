@@ -8,8 +8,8 @@
 // IR: eclipse.reduce {{.*}}kind = max
 // IR: eclipse.act {{.*}}kind = exp
 // IR: eclipse.reduce {{.*}}kind = sum
-// IR: eclipse.matmul {{.*}}accumulate = false} : memref<32x16xf16>, memref<16x16xf16>
-// EASM-COUNT-6: MATMUL
+// IR: eclipse.matmul {{.*}}accumulate = false}
+// EASM-COUNT-4: MATMUL
 // EASM: DMA_STORE {{.*}}rows=32 cols=16
 
 #in3d   = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
