@@ -4,6 +4,7 @@
 #include "eclipse/Dialect/Eclipse/EclipseOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Matchers.h"
 #include <optional>
@@ -91,6 +92,50 @@ private:
   ActKind kind_;
 };
 
+/// silu 的两种等价写法（SwiGLU 的 CFN 拆出来就是这个）：
+///   x / (1 + exp(-x))
+///   x * (1 / (1 + exp(-x)))
+bool isNegOf(Value v, Value x) {
+  if (auto neg = v.getDefiningOp<arith::NegFOp>())
+    return neg.getOperand() == x;
+  if (auto sub = v.getDefiningOp<arith::SubFOp>())
+    return matchPattern(sub.getLhs(), m_AnyZeroFloat()) && sub.getRhs() == x;
+  return false;
+}
+
+bool isSigmoidDenom(Value v, Value x) {
+  auto add = v.getDefiningOp<arith::AddFOp>();
+  if (!add)
+    return false;
+  Value expArg;
+  if (matchPattern(add.getLhs(), m_OneFloat()))
+    expArg = add.getRhs();
+  else if (matchPattern(add.getRhs(), m_OneFloat()))
+    expArg = add.getLhs();
+  else
+    return false;
+  auto exp = expArg.getDefiningOp<math::ExpOp>();
+  return exp && isNegOf(exp.getOperand(), x);
+}
+
+bool isSilu(Value root, Value x) {
+  if (auto div = root.getDefiningOp<arith::DivFOp>())
+    return div.getLhs() == x && isSigmoidDenom(div.getRhs(), x);
+  if (auto mul = root.getDefiningOp<arith::MulFOp>()) {
+    Value other;
+    if (mul.getLhs() == x)
+      other = mul.getRhs();
+    else if (mul.getRhs() == x)
+      other = mul.getLhs();
+    else
+      return false;
+    auto div = other.getDefiningOp<arith::DivFOp>();
+    return div && matchPattern(div.getLhs(), m_OneFloat()) &&
+           isSigmoidDenom(div.getRhs(), x);
+  }
+  return false;
+}
+
 class ActLowering : public OpRewritePattern<linalg::GenericOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
@@ -117,20 +162,24 @@ private:
       return std::nullopt;
 
     Value input = body->getArgument(0);
-    Value lhs, rhs;
+
     if (auto maxOp = dyn_cast<arith::MaximumFOp>(root)) {
-      lhs = maxOp.getLhs();
-      rhs = maxOp.getRhs();
-    } else if (auto maxOp = dyn_cast<arith::MaxNumFOp>(root)) {
-      lhs = maxOp.getLhs();
-      rhs = maxOp.getRhs();
-    } else {
+      Value lhs = maxOp.getLhs(), rhs = maxOp.getRhs();
+      if ((lhs == input && matchPattern(rhs, m_AnyZeroFloat())) ||
+          (rhs == input && matchPattern(lhs, m_AnyZeroFloat())))
+        return ActKind::RELU;
+      return std::nullopt;
+    }
+    if (auto maxOp = dyn_cast<arith::MaxNumFOp>(root)) {
+      Value lhs = maxOp.getLhs(), rhs = maxOp.getRhs();
+      if ((lhs == input && matchPattern(rhs, m_AnyZeroFloat())) ||
+          (rhs == input && matchPattern(lhs, m_AnyZeroFloat())))
+        return ActKind::RELU;
       return std::nullopt;
     }
 
-    if ((lhs == input && matchPattern(rhs, m_AnyZeroFloat())) ||
-        (rhs == input && matchPattern(lhs, m_AnyZeroFloat())))
-      return ActKind::RELU;
+    if (isSilu(body->getTerminator()->getOperand(0), input))
+      return ActKind::SILU;
     return std::nullopt;
   }
 };

@@ -41,7 +41,9 @@ uint32_t ddrBaseAddr(Value base) {
 }
 
 /// 一条 DMA 涉及的 DDR 视图：根基址 + 线性元素偏移 + 2D tile 几何。
-/// 支持 2D 基址（原来的情形）和 3D 基址 + rank-reduced subview（batch 的情形）。
+/// 支持任意嵌套的 cast / memory_space_cast / subview 链（rank-reduced subview、memref 形态的
+/// kernel、写进 KV cache 切片都靠它）。静态 stride 优先用类型里的；动态 stride（bufferize 出来的
+/// 函数实参）按 packed 行主序兜底。
 struct DdrView {
   bool ok = false;
   uint32_t base = 0;
@@ -59,29 +61,60 @@ int64_t packedStride(ArrayRef<int64_t> shape, int64_t dim) {
   return s;
 }
 
+/// 类型里带的全是静态 stride 时返回 true（identity / 静态 strided 都算）。
+bool hasStaticStrides(MemRefType type, SmallVectorImpl<int64_t> &strides) {
+  if (!type.hasStaticShape())
+    return false;
+  int64_t offset = 0;
+  SmallVector<int64_t, 8> st;
+  if (failed(type.getStridesAndOffset(st, offset)))
+    return false;
+  for (int64_t v : st)
+    if (ShapedType::isDynamic(v))
+      return false;
+  strides.assign(st.begin(), st.end());
+  return true;
+}
+
+/// 动态 stride 的退化路径：按 packed 行主序推（老行为）。
+void packedStridesOf(MemRefType type, SmallVectorImpl<int64_t> &strides) {
+  strides.clear();
+  for (size_t i = 0; i < type.getRank(); ++i)
+    strides.push_back(packedStride(type.getShape(), i));
+}
+
 DdrView resolveDdrView(Value view) {
   DdrView info;
-  while (auto castOp = view.getDefiningOp<memref::CastOp>())
-    view = castOp.getSource();
 
-  memref::SubViewOp sub;
-  if (auto s = view.getDefiningOp<memref::SubViewOp>()) {
-    sub = s;
-    view = s.getSource();
+  // 从外层往里剥，收集 subview（外层在前）
+  SmallVector<memref::SubViewOp, 4> subs;
+  Value cur = view;
+  while (true) {
+    if (auto castOp = cur.getDefiningOp<memref::CastOp>()) {
+      cur = castOp.getSource();
+      continue;
+    }
+    if (auto castOp = cur.getDefiningOp<memref::MemorySpaceCastOp>()) {
+      cur = castOp.getSource();
+      continue;
+    }
+    if (auto sub = cur.getDefiningOp<memref::SubViewOp>()) {
+      subs.push_back(sub);
+      cur = sub.getSource();
+      continue;
+    }
+    break;
   }
-  while (auto castOp = view.getDefiningOp<memref::CastOp>())
-    view = castOp.getSource();
-
-  auto castOp = view.getDefiningOp<memref::MemorySpaceCastOp>();
-  if (!castOp)
+  Value root = cur;
+  uint32_t base = ddrBaseAddr(root);
+  if (base == 0)
     return info;
-  Value root = castOp.getSource();
-  auto rootType = mlir::cast<MemRefType>(root.getType());
-  if (!rootType.hasStaticShape())
+  auto rootType = mlir::dyn_cast<MemRefType>(root.getType());
+  if (!rootType || rootType.getRank() < 2)
     return info;
-  auto shape = rootType.getShape();
-  if (shape.size() < 2)
-    return info;
+  SmallVector<int64_t, 8> curStrides;
+  if (!hasStaticStrides(rootType, curStrides))
+    packedStridesOf(rootType, curStrides);
 
   auto getV = [](OpFoldResult f) -> int64_t {
     if (auto v = getConstantIntValue(f))
@@ -91,26 +124,52 @@ DdrView resolveDdrView(Value view) {
         .value();
   };
 
-  const size_t last = shape.size() - 1;
-  info.base = ddrBaseAddr(root);
-  info.elemBytes = rootType.getElementTypeBitWidth() / 8;
-  info.rowStrideElems = static_cast<uint32_t>(packedStride(shape, last - 1));
-
-  if (sub) {
+  int64_t linear = 0;
+  // 从最内层（贴近 root 的）往最外层叠
+  for (auto it = subs.rbegin(); it != subs.rend(); ++it) {
+    auto sub = *it;
     auto offsets = sub.getMixedOffsets();
     auto sizes = sub.getMixedSizes();
-    if (offsets.size() != shape.size() || sizes.size() != shape.size())
+    if (offsets.size() != curStrides.size())
       return info;
-    uint64_t lin = 0;
-    for (size_t i = 0; i < shape.size(); ++i)
-      lin += static_cast<uint64_t>(getV(offsets[i])) * packedStride(shape, i);
-    info.linearElem = lin;
-    info.rows = static_cast<uint32_t>(getV(sizes[last - 1]));
-    info.cols = static_cast<uint32_t>(getV(sizes[last]));
-  } else {
-    info.rows = static_cast<uint32_t>(shape[last - 1]);
-    info.cols = static_cast<uint32_t>(shape[last]);
+    int64_t off = 0;
+    for (size_t i = 0; i < offsets.size(); ++i)
+      off += getV(offsets[i]) * curStrides[i];
+    linear += off;
+
+    auto resType = mlir::cast<MemRefType>(sub.getType());
+    SmallVector<int64_t, 8> newStrides;
+    if (!hasStaticStrides(resType, newStrides)) {
+      // 动态 stride（bufferize 出来的实参）：按 source strides × subview 步长推，
+      // rank-reduced 的丢掉被降的 unit 维
+      SmallVector<int64_t, 8> subStrides;
+      for (auto &f : sub.getMixedStrides())
+        subStrides.push_back(getV(f));
+      llvm::SmallBitVector dropped = sub.getDroppedDims();
+      for (size_t i = 0; i < curStrides.size(); ++i) {
+        if (i < dropped.size() && dropped.test(i))
+          continue;
+        newStrides.push_back(curStrides[i] * subStrides[i]);
+      }
+      if (newStrides.size() != static_cast<size_t>(resType.getRank())) {
+        // 兜底：按结果类型 packed 推（不应该走到，走到也至少是行主序）
+        packedStridesOf(resType, newStrides);
+      }
+    }
+    curStrides = newStrides;
   }
+
+  auto viewType = mlir::dyn_cast<MemRefType>(view.getType());
+  if (!viewType || viewType.getRank() < 2)
+    return info;
+  auto shape = viewType.getShape();
+  info.base = base;
+  info.elemBytes = rootType.getElementTypeBitWidth() / 8;
+  info.linearElem = static_cast<uint64_t>(linear);
+  info.rows = static_cast<uint32_t>(shape[shape.size() - 2]);
+  info.cols = static_cast<uint32_t>(shape[shape.size() - 1]);
+  info.rowStrideElems =
+      static_cast<uint32_t>(curStrides[curStrides.size() - 2]);
   info.ok = true;
   return info;
 }

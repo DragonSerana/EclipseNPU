@@ -38,3 +38,11 @@ add_custom_target(cycle-report
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
   USES_TERMINAL
 )
+
+# H3.5 单层 attention 块（RMSNorm -> QKV 投影 -> RoPE -> GQA -> 输出投影 -> 残差）
+# prefill 8 + decode 2 步，对拍 PyTorch fp16 参考
+add_custom_target(check-layer-attn
+  COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/layer_attn_check.py
+  DEPENDS eclipse-opt eclipse-run
+  USES_TERMINAL
+)

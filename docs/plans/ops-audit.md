@@ -283,6 +283,7 @@ ISA v0.2 冻结的每一条，到这里给一个"落了没有、证据在哪"的
 | `ACT kind = EXP/RSQRT` | e2e 0 ulp（金标准 = fp64 舍入到 fp16）；cycle 走 SFU 档 |
 | `MATMUL` 的 `transA/transB` | cmodel/emit 早就有；**编译器 2026-12 第一次生成 `transB=1`**（attention 的 `QKᵀ`，`GenericMatmulLowering`）。`transA` 的 linalg 形式仍未接 |
 | `REDUCE{MAX,SUM,SQUARE_SUM,ARGMAX}` | 前三个 ✅；ARGMAX 双输出（值 fp16 + 索引 u32）+ `linalg.index`/`cmpf`/`select` 双输出 generic 识别；golden 与编译器版对拍、值逐位、索引零错 |
+| `ACT kind = SILU` | **编译器也认了（2026-12）**：`x/(1+exp(-x))` 和 `x*(1/(1+exp(-x)))` 两种 generic 写法 → `eclipse.act kind=silu`；e2e `act_silu_{16,128}` 对 fp64 参考 **0 ulp**；lit `act_silu.mlir`（顺带验证 relu 不会被误认） |
 | `DDR` 扩到 2GB | `DDR_SIZE=0x80000000`，基址 `0x40000000` |
 | attention = 组合 pattern | 单头 + causal mask、多头 + GQA（`kv = q // g` 写进 affine map）；对拍 torch cos 0.999997 |
 
@@ -293,11 +294,11 @@ ISA v0.2 冻结的每一条，到这里给一个"落了没有、证据在哪"的
 | `DMA_LOAD_ASYNC + WAIT tag` | 编码冻结，编译器/模拟器都不支持 | 模拟器升级到事件驱动（v0.3）时一起做——串行记账表达不了 overlap，先做没意义 |
 | fp32 ACC + MOVER | 未做 | 跨 K 块精度不够（现在实测 6.1e-4 < 1e-2，够用） |
 | GATHER（嵌入/间接寻址） | 未做 | 逐行 DMA 不够快，或者出现非连续访问 |
-| `ACT kind = SILU` | **cmodel ✅、编译器 ❌**（没有 `linalg.silu` 具名 op，需要按 generic 认 `x/(1+exp(-x))`） | H3.5 的 SwiGLU 之前必须补，否则 FFN 那一层编译不过 |
+
 | int8 / W4 量化 | 未做 | H4 的 roofline 出数字之后 |
 
 ### 8.3 一句话小结
 
-v0.2 冻结的 op 集**没有一条是"设计了但用不上"的**：三算子（matmul / reduce+argmax / attention）
-把每一类指令都至少驱动了一次。反过来，唯一"用上了但还不够"的是 SILU——它是 FFN 的必需品，
-却还停在 cmodel 里，编译器认不出来。这条记进 H3.5 的移交注记。
+v0.2 冻结的 op 集**全部兑现、没有一条是"设计了但用不上"的**：三算子（matmul / reduce+argmax /
+attention）把每一类指令都至少驱动了一次；剩下的唯一缺口 SILU 也在 2026-12 补进编译器，
+SwiGLU 现在可以直接用 `ACT{SILU} + ELEMENTWISE_MUL` 表达。

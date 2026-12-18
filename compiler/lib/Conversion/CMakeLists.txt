@@ -28,5 +28,6 @@ add_mlir_library(EclipseConversionPasses
   MLIRFuncDialect
   MLIRLinalgDialect
   MLIRMemRefDialect
+  MLIRMathDialect
   EclipseDialect
 )

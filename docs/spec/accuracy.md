@@ -272,3 +272,49 @@ tile 规划落地后编译器版从 16696 降到 16376，比值 `14296 / 16376 =
 结论：这 2.7 个点的差距**不是 cmodel 或数值问题，是融合**——切片的读只有"生产者留在 SRAM、
 消费者直接读"才能消，那是 H3.5 的 SRAM 编排。**不为了让判据好看去改 golden 的调度**：
 golden 是"手写能到多好"的规格书，不是"照着编译器写"的作业。
+
+## v0.2：H3.5 单层 attention 块（decoder layer 的 attention 半边）
+
+### 范围与形状
+
+`RMSNorm → QKV 投影 → RoPE → GQA attention（causal）→ 输出投影 → 残差`，即一个 decoder layer
+的 attention 侧全部内容（MLP 侧另算）。Qwen2.5-0.5B 的超参：`hidden=896`、14 个 Q 头、2 个 KV 头、
+`head_dim=64`、`eps=1e-6`、`rope_theta=1e6`；`scale=0.125` 在权重转换时折进 `Wq`。
+
+### 口径（H4 沿用）
+
+- **参考 1（逐算子 fp16）**：`tools/layer_attn_check.py` 的 `ref_step`，镜像 ISA 的每一步
+  （matmul 走 fp32 累加再舍 fp16；ewise/reduce/act 每步独立舍 fp16）。用来抓实现 bug。
+- **参考 2（fp32 真值）**：同脚本的 `fp32_ref_step`，全程 fp32 不模拟逐算子舍入。用来验数学。
+- **容差**：`cos ≥ 0.999`，归一化 max rel err `< 1e-2`（沿用全局口径）。
+- **KV cache**：写入的 K/V 行要求与参考**逐位相等**（不是容差）；已存在的旧行要求**不被改动**。
+- 实测（seed=0）：
+
+| 步骤 | 参考 1 cos / err | 参考 2（fp32）cos / err | cycle |
+| --- | --- | --- | --- |
+| prefill（8 token，pad 到 16） | 0.999997 / 9.44e-4 | 0.999995 / 1.26e-3 | 413743 |
+| decode 第 1 步（pos=8） | 1.000000 / 7.95e-4 | 0.999999 / 1.06e-3 | 391093 |
+| decode 第 2 步（pos=9） | 1.000000 / 6.19e-4 | 1.000000 / 7.74e-4 | 391093 |
+
+### 实现约定（影响以后 H4 的复现）
+
+- **布局桥**：QKV 投影的输出是 **head-major** `[heads, seq, 64]`（不是 HF 的 `[seq, 896]`）：
+  batched matmul 的 lhs 不带 batch（所有头共用同一份 `x`），由 lowering 直接写到 head-major；
+  `o_proj` 用"跨 batch 求和"的 matmul `Σ_h O_h @ Wo_h` 一次得到 `[seq, 896]`。**全链路不需要 transpose**。
+- **RoPE 折进投影**：`W_swap = W @ P`（`P` 是 `rotate_half` 的置换矩阵，−1 在上半），
+  于是 `rotate_half(q) = x_norm @ (Wq @ P)`；再 `Q*cos + Q_swap*sin`。cos/sin 由宿主按位置算好，
+  以 `[heads, seq, 64]` 传入（按头复制）。代价是 Q/K 投影算两遍。
+- **RMSNorm 的缩放**：kernel 里 `t = sumsq + 896*eps`、`inv = rsqrt(t)`、`y = x*inv*gamma_s`；
+  对 `1/√(mean+eps)` 来说 `gamma_s = gamma * √896`（`gamma_s` 由权重转换算好，**不是** `gamma/√896`）。
+- **16 对齐**：matmul 要求 `K % 16 == 0`。prefill 的 8 个 token 和 decode 的 1 个 token 都 pad 到 16 行；
+  padding 行用有限值的 mask（不会全 −inf），输出忽略。decode 的 KV 只算/只写一行
+  （从 `x_norm` 第 0 行切），绕开 `[heads,1,1]` 的 2 字节批步长破坏 DMA **16B 地址对齐**的问题。
+- **KV cache 写**：cache `[2,16,64]` 是 in/out 参数；K 的 RoPE 结果与 V 投影的 dst 是 cache 第 `pos` 行
+  的 `memref.subview`（strided），DDR 地址按 subview 链算。写入后 hazard 检查器要求 store→load 有 fence。
+
+### 已知限制
+
+- 8 token 的 prefill 被 pad 到 16（算力浪费约一半）；这是 `K%16` 的编译器约束，不是硬件 padding 优化。
+- 单层 attention 块的输入输出固定是 `[16,896]`（padding 行参与计算，结果忽略）。
+- 还没与 MLP 块拼成完整一层；权重转换目前是 `layer_attn_check.py` 里的雏形（`W_swap`/`gamma_s`/cos-sin 表）。
+- 这份 cycle 是逐 op lowering 的串行账，没有任何融合/流水；不能拿来跟手写 golden 比。

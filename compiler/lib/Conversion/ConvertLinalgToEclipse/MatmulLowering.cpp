@@ -50,9 +50,61 @@ TilePlan planMatmulTiles(int64_t M, int64_t N, int64_t K, int64_t elemBytes) {
   return {tileN, tileK};
 }
 
+/// 往 dstSram 里做一组 K 块 matmul：首块 acc = firstTileAccumulate，后续 acc=true。
+/// lhsSram/rhsSram 由调用方分配（sum-over-batch 要在多个 batch 间复用）。
+LogicalResult emitKBlocks(Location loc, PatternRewriter &rewriter, Value lhsDDR,
+                          Value rhsDDR, Value lhsSram, Value rhsSram,
+                          Value dstSram, bool transB, Value lhsBatch,
+                          Value rhsBatch, int64_t m, int64_t k, int64_t tileK,
+                          int64_t n0, int64_t nCur, bool firstTileAccumulate) {
+  auto emitTile = [&](Value ik, bool accumulate) {
+    // rhs 按 [K,N] 存时 tile 是 (ik, n0) 大小 (tileK, nCur)；
+    // 按 [N,K] 存（transB）时是 (n0, ik) 大小 (nCur, tileK)
+    Value rhsTile =
+        transB ? makeDdrTile(rewriter, loc, rhsDDR, rhsBatch,
+                             rewriter.getIndexAttr(n0), ik, nCur, tileK)
+               : makeDdrTile(rewriter, loc, rhsDDR, rhsBatch, ik,
+                             rewriter.getIndexAttr(n0), tileK, nCur);
+    Value lhsTile = makeDdrTile(rewriter, loc, lhsDDR, lhsBatch,
+                                rewriter.getIndexAttr(0), ik, m, tileK);
+
+    DmaLoadOp::create(rewriter, loc, lhsTile, lhsSram);
+    DmaLoadOp::create(rewriter, loc, rhsTile, rhsSram);
+    SyncOp::create(rewriter, loc);
+
+    MatmulOp::create(rewriter, loc, lhsSram, rhsSram, dstSram,
+                     rewriter.getBoolAttr(accumulate),
+                     rewriter.getBoolAttr(false),
+                     rewriter.getBoolAttr(transB));
+    SyncOp::create(rewriter, loc);
+  };
+
+  const int64_t kTiles = k / tileK;
+  if (kTiles == 1) {
+    emitTile(arith::ConstantIndexOp::create(rewriter, loc, 0),
+             firstTileAccumulate);
+    return success();
+  }
+  emitTile(arith::ConstantIndexOp::create(rewriter, loc, 0),
+           firstTileAccumulate);
+  Value lb = arith::ConstantIndexOp::create(rewriter, loc, 1);
+  Value ub = arith::ConstantIndexOp::create(rewriter, loc, kTiles);
+  Value step = arith::ConstantIndexOp::create(rewriter, loc, 1);
+  auto forOp = scf::ForOp::create(rewriter, loc, lb, ub, step);
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(forOp.getBody());
+    Value iv = forOp.getInductionVar();
+    Value tkc = arith::ConstantIndexOp::create(rewriter, loc, tileK);
+    Value ik = arith::MulIOp::create(rewriter, loc, iv, tkc);
+    emitTile(ik, true);
+  }
+  return success();
+}
+
 /// lhs [M,K]，rhs 按 transB 取 [K,N] 或 [N,K]，dst [M,N]。
 /// K 按 tileK 切成 scf.for，首块 acc=false 其余 acc=true，dst tile 驻留 SRAM。
-/// batch 非空时三个 root 都是 3D（[B, ...]），每个 batch 单独走一遍 K 分块。
+/// batch 非空时对应 root 是 3D（[B, ...]）；三个操作数的 batch 可以各自为空（广播）。
 LogicalResult buildMatmulTiles(Location loc, PatternRewriter &rewriter,
                                Value lhsDDR, Value rhsDDR, Value dstDDR,
                                bool transB, Value lhsBatch, Value rhsBatch,
@@ -61,10 +113,9 @@ LogicalResult buildMatmulTiles(Location loc, PatternRewriter &rewriter,
   auto rhsType = mlir::cast<MemRefType>(rhsDDR.getType());
   auto dstType = mlir::cast<MemRefType>(dstDDR.getType());
 
-  const size_t skip = lhsBatch ? 1 : 0;
-  auto lhsShape = lhsType.getShape().drop_front(skip);
-  auto rhsShape = rhsType.getShape().drop_front(skip);
-  auto dstShape = dstType.getShape().drop_front(skip);
+  auto lhsShape = lhsType.getShape().drop_front(lhsBatch ? 1 : 0);
+  auto rhsShape = rhsType.getShape().drop_front(rhsBatch ? 1 : 0);
+  auto dstShape = dstType.getShape().drop_front(dstBatch ? 1 : 0);
 
   const int64_t m = lhsShape[0];
   const int64_t k = lhsShape[1];
@@ -77,7 +128,6 @@ LogicalResult buildMatmulTiles(Location loc, PatternRewriter &rewriter,
   if (k % tileK != 0)
     return failure();
 
-  const int64_t kTiles = k / tileK;
   auto lhsTileType = MemRefType::get({m, tileK}, lhsType.getElementType());
 
   for (int64_t n0 = 0; n0 < n; n0 += tileN) {
@@ -91,45 +141,10 @@ LogicalResult buildMatmulTiles(Location loc, PatternRewriter &rewriter,
     Value rhsSram = memref::AllocOp::create(rewriter, loc, rhsTileType);
     Value dstSram = memref::AllocOp::create(rewriter, loc, dstTileType);
 
-    auto emitTile = [&](Value ik, bool accumulate) {
-      // rhs 按 [K,N] 存时 tile 是 (ik, n0) 大小 (tileK, nCur)；
-      // 按 [N,K] 存（transB）时是 (n0, ik) 大小 (nCur, tileK)
-      Value rhsTile =
-          transB ? makeDdrTile(rewriter, loc, rhsDDR, rhsBatch,
-                               rewriter.getIndexAttr(n0), ik, nCur, tileK)
-                 : makeDdrTile(rewriter, loc, rhsDDR, rhsBatch, ik,
-                               rewriter.getIndexAttr(n0), tileK, nCur);
-      Value lhsTile = makeDdrTile(rewriter, loc, lhsDDR, lhsBatch,
-                                  rewriter.getIndexAttr(0), ik, m, tileK);
-
-      DmaLoadOp::create(rewriter, loc, lhsTile, lhsSram);
-      DmaLoadOp::create(rewriter, loc, rhsTile, rhsSram);
-      SyncOp::create(rewriter, loc);
-
-      MatmulOp::create(rewriter, loc, lhsSram, rhsSram, dstSram,
-                       rewriter.getBoolAttr(accumulate),
-                       rewriter.getBoolAttr(false),
-                       rewriter.getBoolAttr(transB));
-      SyncOp::create(rewriter, loc);
-    };
-
-    if (kTiles == 1) {
-      emitTile(arith::ConstantIndexOp::create(rewriter, loc, 0), false);
-    } else {
-      emitTile(arith::ConstantIndexOp::create(rewriter, loc, 0), false);
-      Value lb = arith::ConstantIndexOp::create(rewriter, loc, 1);
-      Value ub = arith::ConstantIndexOp::create(rewriter, loc, kTiles);
-      Value step = arith::ConstantIndexOp::create(rewriter, loc, 1);
-      auto forOp = scf::ForOp::create(rewriter, loc, lb, ub, step);
-      {
-        OpBuilder::InsertionGuard guard(rewriter);
-        rewriter.setInsertionPointToStart(forOp.getBody());
-        Value iv = forOp.getInductionVar();
-        Value tkc = arith::ConstantIndexOp::create(rewriter, loc, tileK);
-        Value ik = arith::MulIOp::create(rewriter, loc, iv, tkc);
-        emitTile(ik, true);
-      }
-    }
+    if (failed(emitKBlocks(loc, rewriter, lhsDDR, rhsDDR, lhsSram, rhsSram,
+                           dstSram, transB, lhsBatch, rhsBatch, m, k, tileK, n0,
+                           nCur, /*firstTileAccumulate=*/false)))
+      return failure();
 
     // 整块 store 走原路径（subview 会让 elide-copies 认不出 store→load 的往返）
     if (!dstBatch && n0 == 0 && nCur == n) {
@@ -147,6 +162,90 @@ LogicalResult buildMatmulTiles(Location loc, PatternRewriter &rewriter,
     memref::DeallocOp::create(rewriter, loc, lhsSram);
   }
 
+  return success();
+}
+
+/// Σ_batch lhs[batch] @ rhs[batch] → 2D dst（o_proj：Σ_h O_h @ Wo_h）。
+/// 同一块 dst SRAM 贯穿所有 batch，最后 store 一次；只有全局第一块 acc=false。
+LogicalResult buildSumOverBatchMatmul(Location loc, PatternRewriter &rewriter,
+                                      Value lhsDDR, Value rhsDDR, Value dstDDR,
+                                      bool transB) {
+  auto lhsType = mlir::cast<MemRefType>(lhsDDR.getType());
+  auto rhsType = mlir::cast<MemRefType>(rhsDDR.getType());
+  auto dstType = mlir::cast<MemRefType>(dstDDR.getType());
+  if (lhsType.getRank() != 3 || rhsType.getRank() != 3 ||
+      dstType.getRank() != 2)
+    return failure();
+  if (!lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
+      !dstType.hasStaticShape())
+    return failure();
+
+  const int64_t batchSize = lhsType.getShape()[0];
+  const int64_t m = lhsType.getShape()[1];
+  const int64_t k = lhsType.getShape()[2];
+  const int64_t n = transB ? rhsType.getShape()[1] : rhsType.getShape()[2];
+  const int64_t elemBytes = lhsType.getElementTypeBitWidth() / 8;
+  if (rhsType.getShape()[0] != batchSize)
+    return failure();
+  if (dstType.getShape()[0] != m || dstType.getShape()[1] != n)
+    return failure();
+
+  const TilePlan plan = planMatmulTiles(m, n, k, elemBytes);
+  const int64_t tileN = plan.tileN;
+  const int64_t tileK = plan.tileK;
+  if (k % tileK != 0)
+    return failure();
+
+  auto lhsTileType = MemRefType::get({m, tileK}, lhsType.getElementType());
+
+  for (int64_t n0 = 0; n0 < n; n0 += tileN) {
+    const int64_t nCur = std::min(tileN, n - n0);
+    auto rhsTileType =
+        transB ? MemRefType::get({nCur, tileK}, rhsType.getElementType())
+               : MemRefType::get({tileK, nCur}, rhsType.getElementType());
+    auto dstTileType = MemRefType::get({m, nCur}, dstType.getElementType());
+
+    Value lhsSram = memref::AllocOp::create(rewriter, loc, lhsTileType);
+    Value rhsSram = memref::AllocOp::create(rewriter, loc, rhsTileType);
+    Value dstSram = memref::AllocOp::create(rewriter, loc, dstTileType);
+
+    // batch 0：全局第一块 acc=false
+    if (failed(emitKBlocks(loc, rewriter, lhsDDR, rhsDDR, lhsSram, rhsSram,
+                           dstSram, transB,
+                           arith::ConstantIndexOp::create(rewriter, loc, 0),
+                           arith::ConstantIndexOp::create(rewriter, loc, 0), m,
+                           k, tileK, n0, nCur, /*firstTileAccumulate=*/false)))
+      return failure();
+
+    if (batchSize > 1) {
+      Value lb = arith::ConstantIndexOp::create(rewriter, loc, 1);
+      Value ub = arith::ConstantIndexOp::create(rewriter, loc, batchSize);
+      Value step = arith::ConstantIndexOp::create(rewriter, loc, 1);
+      auto forOp = scf::ForOp::create(rewriter, loc, lb, ub, step);
+      {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(forOp.getBody());
+        Value iv = forOp.getInductionVar();
+        if (failed(emitKBlocks(loc, rewriter, lhsDDR, rhsDDR, lhsSram, rhsSram,
+                               dstSram, transB, iv, iv, m, k, tileK, n0, nCur,
+                               /*firstTileAccumulate=*/true)))
+          return failure();
+      }
+    }
+
+    if (n0 == 0 && nCur == n) {
+      DmaStoreOp::create(rewriter, loc, dstSram, dstDDR);
+    } else {
+      Value dstTile = makeDdrTile(rewriter, loc, dstDDR, Value(),
+                                  rewriter.getIndexAttr(0),
+                                  rewriter.getIndexAttr(n0), m, nCur);
+      DmaStoreOp::create(rewriter, loc, dstSram, dstTile);
+    }
+    SyncOp::create(rewriter, loc);
+    memref::DeallocOp::create(rewriter, loc, dstSram);
+    memref::DeallocOp::create(rewriter, loc, rhsSram);
+    memref::DeallocOp::create(rewriter, loc, lhsSram);
+  }
   return success();
 }
 
@@ -329,9 +428,17 @@ public:
     AffineExpr d2 = getAffineDimExpr(2, ctx);
     AffineExpr d3 = getAffineDimExpr(3, ctx);
 
-    if (maps[0].getNumResults() != 3 || maps[0].getResult(0) != d0 ||
-        maps[0].getResult(1) != d1 || maps[0].getResult(2) != d3)
+    // lhs 可以带 batch 维（d0,d1,d3），也可以不带（d1,d3）——投影时所有 head 共用同一份 x
+    bool lhsBatched = false;
+    if (maps[0].getNumResults() == 3 && maps[0].getResult(0) == d0 &&
+        maps[0].getResult(1) == d1 && maps[0].getResult(2) == d3) {
+      lhsBatched = true;
+    } else if (maps[0].getNumResults() == 2 && maps[0].getResult(0) == d1 &&
+               maps[0].getResult(1) == d3) {
+      lhsBatched = false;
+    } else {
       return failure();
+    }
     if (maps[2].getNumResults() != 3 || maps[2].getResult(0) != d0 ||
         maps[2].getResult(1) != d1 || maps[2].getResult(2) != d2)
       return failure();
@@ -372,13 +479,13 @@ public:
     auto dstType = mlir::dyn_cast<MemRefType>(op.getOutputs()[0].getType());
     if (!lhsType || !rhsType || !dstType)
       return failure();
-    if (lhsType.getRank() != 3 || rhsType.getRank() != 3 ||
+    if (lhsType.getRank() != (lhsBatched ? 3 : 2) || rhsType.getRank() != 3 ||
         dstType.getRank() != 3)
       return failure();
     if (!lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
         !dstType.hasStaticShape())
       return failure();
-    const int64_t batchSize = lhsType.getShape()[0];
+    const int64_t batchSize = dstType.getShape()[0];
     if (dstType.getShape()[0] != batchSize)
       return failure();
     if (rhsType.getShape()[0] != batchSize / group)
@@ -420,10 +527,84 @@ public:
         rhsBatch = arith::FloorDivSIOp::create(rewriter, loc, iv, g);
       }
       if (failed(buildMatmulTiles(loc, rewriter, lhsDDR, rhsDDR, dstDDR, transB,
-                                  iv, rhsBatch, iv)))
+                                  lhsBatched ? iv : Value(), rhsBatch, iv)))
         return failure();
     }
 
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+/// 跨 batch 求和的 matmul：Σ_head lhs[head] @ rhs[head]（o_proj 用）。
+///   iterators = [reduction(batch), parallel(M), parallel(N), reduction(K)]
+///   maps      = [(d0,d1,d2,d3)->(d0,d1,d3), (d0,d1,d2,d3)->(d0,d3,d2), (d0,d1,d2,d3)->(d1,d2)]
+/// 输出是 2D（batch 维被归约掉）。
+class MatmulSumOverBatchLowering : public OpRewritePattern<linalg::GenericOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(linalg::GenericOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getInputs().size() != 2 || op.getOutputs().size() != 1)
+      return failure();
+    auto iterators = op.getIteratorTypesArray();
+    if (iterators.size() != 4 ||
+        iterators[0] != utils::IteratorType::reduction ||
+        iterators[1] != utils::IteratorType::parallel ||
+        iterators[2] != utils::IteratorType::parallel ||
+        iterators[3] != utils::IteratorType::reduction)
+      return failure();
+
+    auto maps = op.getIndexingMapsArray();
+    if (maps.size() != 3)
+      return failure();
+    auto ctx = op.getContext();
+    AffineExpr d0 = getAffineDimExpr(0, ctx);
+    AffineExpr d1 = getAffineDimExpr(1, ctx);
+    AffineExpr d2 = getAffineDimExpr(2, ctx);
+    AffineExpr d3 = getAffineDimExpr(3, ctx);
+    if (maps[0].getNumResults() != 3 || maps[0].getResult(0) != d0 ||
+        maps[0].getResult(1) != d1 || maps[0].getResult(2) != d3)
+      return failure();
+    if (maps[1].getNumResults() != 3 || maps[1].getResult(0) != d0)
+      return failure();
+    bool transB = false;
+    if (maps[1].getResult(1) == d3 && maps[1].getResult(2) == d2) {
+      transB = false;
+    } else if (maps[1].getResult(1) == d2 && maps[1].getResult(2) == d3) {
+      transB = true;
+    } else {
+      return failure();
+    }
+    if (maps[2].getNumResults() != 2 || maps[2].getResult(0) != d1 ||
+        maps[2].getResult(1) != d2)
+      return failure();
+
+    Block *body = op.getBody();
+    Value lhsArg = body->getArgument(0);
+    Value rhsArg = body->getArgument(1);
+    Value accArg = body->getArgument(2);
+    Operation *root = body->getTerminator()->getOperand(0).getDefiningOp();
+    auto add = root ? dyn_cast<arith::AddFOp>(root) : nullptr;
+    if (!add)
+      return failure();
+    Value other = (add.getLhs() == accArg) ? add.getRhs() : add.getLhs();
+    auto mul = other.getDefiningOp<arith::MulFOp>();
+    if (!mul)
+      return failure();
+    const bool pair = (mul.getLhs() == lhsArg && mul.getRhs() == rhsArg) ||
+                      (mul.getLhs() == rhsArg && mul.getRhs() == lhsArg);
+    if (!pair)
+      return failure();
+
+    Location loc = op.getLoc();
+    Value lhsDDR = toDDR(rewriter, loc, op.getInputs()[0]);
+    Value rhsDDR = toDDR(rewriter, loc, op.getInputs()[1]);
+    Value dstDDR = toDDR(rewriter, loc, op.getOutputs()[0]);
+    if (failed(buildSumOverBatchMatmul(loc, rewriter, lhsDDR, rhsDDR, dstDDR,
+                                       transB)))
+      return failure();
     rewriter.eraseOp(op);
     return success();
   }
@@ -437,6 +618,7 @@ void populateMatmulLowering(RewritePatternSet &patterns) {
   patterns.add<BatchMatmulLowering>(context);
   patterns.add<GenericMatmulLowering>(context);
   patterns.add<BatchedGenericMatmulLowering>(context);
+  patterns.add<MatmulSumOverBatchLowering>(context);
 }
 
 } // namespace mlir::eclipse

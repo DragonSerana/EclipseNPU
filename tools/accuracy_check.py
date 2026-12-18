@@ -23,7 +23,7 @@ WORK = os.path.join(ROOT, "build", "tests-data")
 #   "matmul"              A[M,K] @ B[K,N] (+bias) (+relu)
 #   add/sub/mul/div       A <op> B，A/B 同形状 [M,N]（K 忽略）
 #   relu/exp/rsqrt        ACT 一元算子，只要 A[M,N]
-ACT_OPS = ("relu", "exp", "rsqrt")
+ACT_OPS = ("relu", "exp", "rsqrt", "silu")
 EWISE_OPS = ("add", "sub", "mul", "div")
 
 # case table：链路 x 尺寸。seed 固定 -> 可复现；op/bias/relu 决定参考公式。
@@ -47,9 +47,11 @@ CASES = [
     {"name": "act_relu_16",      "M": 16,  "N": 16,  "K": 1,   "op": "relu",   "bias": False, "relu": False},
     {"name": "act_exp_16",       "M": 16,  "N": 16,  "K": 1,   "op": "exp",    "bias": False, "relu": False},
     {"name": "act_rsqrt_16",     "M": 16,  "N": 16,  "K": 1,   "op": "rsqrt",  "bias": False, "relu": False},
+    {"name": "act_silu_16",      "M": 16,  "N": 16,  "K": 1,   "op": "silu",   "bias": False, "relu": False},
     {"name": "act_relu_128",     "M": 128, "N": 128, "K": 1,   "op": "relu",   "bias": False, "relu": False},
     {"name": "act_exp_128",      "M": 128, "N": 128, "K": 1,   "op": "exp",    "bias": False, "relu": False},
     {"name": "act_rsqrt_128",    "M": 128, "N": 128, "K": 1,   "op": "rsqrt",  "bias": False, "relu": False},
+    {"name": "act_silu_128",     "M": 128, "N": 128, "K": 1,   "op": "silu",   "bias": False, "relu": False},
     # 广播：B 缩小成 [1,N]（row）、[M,1]（col）、[M,blk]（blk，逐行按 j mod blk 读）。
     # 128x128 是方阵，正好验证"靠 shape 里的 1 维区分"、而不是靠行列不相等。
     {"name": "ewise_bcast_row_128",     "M": 128, "N": 128, "K": 1, "op": "mul", "bcast": "row", "bias": False, "relu": False},

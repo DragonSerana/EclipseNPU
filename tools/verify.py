@@ -44,7 +44,7 @@ def parse_args():
     )
     ap.add_argument(
         "--act",
-        choices=["relu", "exp", "rsqrt"],
+        choices=["relu", "exp", "rsqrt", "silu"],
         default=None,
         help="一元 ACT 对拍：参考 = fp64 <op> A 后舍到 fp16，按 ulp 判",
     )
@@ -111,6 +111,8 @@ def act_reference(kind, A):
             g = np.maximum(x, 0.0)
         elif kind == "exp":
             g = np.exp(x)
+        elif kind == "silu":
+            g = x / (1.0 + np.exp(-x))
         else:  # rsqrt
             g = 1.0 / np.sqrt(x)
         return g.astype(np.float16)

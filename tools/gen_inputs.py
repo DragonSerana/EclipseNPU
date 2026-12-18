@@ -24,6 +24,8 @@ ACT_RANGES = {
     "relu": ("normal", 0.0, 0.0),  # 标准正态，正负都要有
     "exp": ("uniform", -12.0, 12.0),
     "rsqrt": ("loguniform", -3.0, 3.0),  # exp(U(-3,3)) -> x∈[0.05,20]，rsqrt∈[0.22,4.5]
+    # silu：两端都要压到（silu(-8)≈-0.0027、silu(8)≈7.9997），中间线性区也要覆盖
+    "silu": ("uniform", -8.0, 8.0),
 }
 
 

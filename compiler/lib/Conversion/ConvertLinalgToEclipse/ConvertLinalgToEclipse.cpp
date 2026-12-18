@@ -5,6 +5,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Rewrite/FrozenRewritePatternSet.h"
@@ -25,7 +26,7 @@ public:
 
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<scf::SCFDialect, arith::ArithDialect, memref::MemRefDialect,
-                    EclipseDialect>();
+                    math::MathDialect, EclipseDialect>();
   }
 
   void runOnOperation() override {
@@ -35,7 +36,8 @@ public:
     ConversionTarget target(getContext());
     target.addLegalDialect<EclipseDialect, arith::ArithDialect,
                            func::FuncDialect, memref::MemRefDialect,
-                           scf::SCFDialect, tensor::TensorDialect>();
+                           scf::SCFDialect, tensor::TensorDialect,
+                           math::MathDialect>();
     target.addIllegalDialect<linalg::LinalgDialect>();
 
     if (failed(applyPartialConversion(getOperation(), target,

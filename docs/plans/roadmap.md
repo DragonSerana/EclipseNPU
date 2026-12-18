@@ -17,6 +17,10 @@
 
 > v0.12 变更（2026-12）：**H3.3 留下的两笔 matmul 硬账清掉**——① DDR 布局改成按实际大小前进（>64KB 的 tensor 不再互相覆盖），多头 attention e2e 升到真 Qwen 的 **14 头 / 2 KV 头**；② matmul 的 N 分块 + tile 尺寸按 SRAM 预算推（`planMatmulTiles`），`up_proj` 全形状 4 个 N tile、`down_proj` 全形状 e2e 通过（H3.3 的 matmul 验收终于交掉）。attention 编译器版因此从 85.6% 升到 **87.3%** 于手写 golden。下一步：`ACT=SILU` 的编译器识别（SwiGLU 必需）→ H3.5。
 
+> v0.13 变更（2026-12）：**`ACT kind = SILU` 的编译器识别补上**——`x/(1+exp(-x))` 和 `x*(1/(1+exp(-x)))` 两种 linalg generic 写法都认成 `eclipse.act{kind=silu}`（为此把 `math` 方言加进合法集）；e2e `act_silu_{16,128}` 对 fp64 参考 **0 ulp**。SwiGLU 现在能直接编译（`ACT{SILU}` + `EWISE_MUL`）。**ISA v0.2 的 op 清单至此全部兑现**，H3.5 的前置只剩 H3.5 自己。
+
+> v0.14 变更（2026-12）：**H3.5 单层 attention 块打通**——RMSNorm → QKV 投影 → RoPE → GQA attention（causal）→ 输出投影 → 残差，prefill 8 token（pad 到 16）+ decode 2 步（KV cache 行写回），对拍 fp16 逐算子参考与 fp32 真值都在 `cos ≥ 0.999 / err < 1e-2` 内（实测 ~1e-3），KV 行逐位一致、旧行不被改，四关（`check-eclipse` 29/29 / `check-golden` / `check-accuracy` / 新增的 `check-layer-attn`）全绿。新增的编译器能力：**lhs 广播的 batched matmul**（head-major 投影）、**跨 batch 求和的 matmul**（o_proj `Σ_h O_h·Wo_h`）、**DDR 视图链支持任意 cast/msubview 嵌套**（写进 KV cache 切片的 `subview`、decode 从 `x_norm` 第 0 行切 K/V）。剩余：SwiGLU MLP 块 + 整层拼装 + 权重转换工具 + 层内 cycle 拆解。
+
 ## 指导原则
 
 核心技能锚点：MLIR lowering 栈（linalg / transform / memref / scf）、tiling 与调度、roofline 分析、ISA 协同设计、HIP/CK 算子调优。

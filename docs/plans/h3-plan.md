@@ -131,7 +131,7 @@ done：每层的标准是"cycle 能手算 + 波形与手算一致 + 歧义清单
 
 ## 6. isa添加
 ELEMENTWISE_SUB / MUL / DIV	 已完成
-ACT kind 扩宽 {EXP, RSQRT, SILU}	EXP/RSQRT 已完成（e2e 逐位一致，0 ulp）；SILU 等 H3.3 SwiGLU
+ACT kind 扩宽 {EXP, RSQRT, SILU}	EXP/RSQRT/SILU 都已完成（e2e 逐位一致，0 ulp；SILU 的编译器识别 2026-12 补上，两种 generic 写法都认）
 MATMUL 加 transA/transB
 ELEMENTWISE 加 rhs 读模式	已完成（EwiseParam 加 cols/rhsBlk/rhsStride，参数纯从 shape 推）
 REDUCE{kind}	设计已冻结（2026-09 定）：无 axis 字段（归约方向由 cols 决定，rows=1 即全量）；
