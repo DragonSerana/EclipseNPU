@@ -102,6 +102,20 @@ public:
           freeRanges.end());
     };
 
+    // 相邻/重叠的空闲区间合并：不合并的话，被小分配切开的碎片会让大 tile 明明够空间却放不下
+    // （MLP 的 152KB tile 就撞过这个）。
+    auto normalizeFree = [&]() {
+      std::sort(freeRanges.begin(), freeRanges.end(), byBegin);
+      llvm::SmallVector<FreeRange, 8> merged;
+      for (auto &r : freeRanges) {
+        if (!merged.empty() && merged.back().end >= r.begin)
+          merged.back().end = std::max(merged.back().end, r.end);
+        else
+          merged.push_back(r);
+      }
+      freeRanges = merged;
+    };
+
     auto allocRange = [&](uint32_t size, uint32_t align) -> uint32_t {
       for (auto it = freeRanges.begin(); it != freeRanges.end(); ++it) {
         uint32_t start = (it->begin + align - 1) / align * align;
@@ -112,7 +126,7 @@ public:
             freeRanges.push_back({r.begin, start});
           if (start + size < r.end)
             freeRanges.push_back({start + size, r.end});
-          std::sort(freeRanges.begin(), freeRanges.end(), byBegin);
+          normalizeFree();
           return start;
         }
       }
@@ -148,7 +162,7 @@ public:
           if (!usedAfter) {
             freeRanges.push_back({it->second.first,
                                   it->second.first + it->second.second});
-            std::sort(freeRanges.begin(), freeRanges.end(), byBegin);
+            normalizeFree();
           }
         }
         continue;

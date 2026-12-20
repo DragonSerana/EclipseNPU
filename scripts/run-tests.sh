@@ -10,4 +10,4 @@ cmake -S . -B build \
   -G Ninja
 
 cmake --build build -j"$(nproc)"
-cmake --build build --target check-eclipse check-golden check-accuracy check-layer-attn
+cmake --build build --target check-eclipse check-golden check-accuracy check-layer-attn check-layer-mlp check-layer

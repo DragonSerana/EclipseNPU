@@ -154,7 +154,9 @@ def gen_prefill(seed):
     cosK, sinK = rope_cos_sin(np.arange(SEQ_PAD), HEAD_DIM, THETA)
     cosK = h16(np.broadcast_to(cosK, (KV_HEADS, SEQ_PAD, HEAD_DIM)).copy())
     sinK = h16(np.broadcast_to(sinK, (KV_HEADS, SEQ_PAD, HEAD_DIM)).copy())
-    m = causal_mask(SEQ_PAD, SEQ_PAD, 8, 8, np.arange(SEQ_PAD), np.arange(SEQ_PAD))
+    # 真实行 0..7 的 mask 不受影响（key > q 照样 -inf）；padding 行给出有限 mask，
+    # 避免 NaN 行（padding 行的输出忽略，但 NaN 传播到下一步会污染调试）。
+    m = causal_mask(SEQ_PAD, SEQ_PAD, SEQ_PAD, SEQ_PAD, np.arange(SEQ_PAD), np.arange(SEQ_PAD))
     mask = h16(np.broadcast_to(m, (HEADS, SEQ_PAD, SEQ_PAD)).copy())
     cache = np.zeros((KV_HEADS, SEQ_PAD, HEAD_DIM), dtype=np.float16)
     return w, x, cosQ, sinQ, cosK, sinK, mask, cache

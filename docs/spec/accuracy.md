@@ -318,3 +318,48 @@ golden 是"手写能到多好"的规格书，不是"照着编译器写"的作业
 - 单层 attention 块的输入输出固定是 `[16,896]`（padding 行参与计算，结果忽略）。
 - 还没与 MLP 块拼成完整一层；权重转换目前是 `layer_attn_check.py` 里的雏形（`W_swap`/`gamma_s`/cos-sin 表）。
 - 这份 cycle 是逐 op lowering 的串行账，没有任何融合/流水；不能拿来跟手写 golden 比。
+
+## v0.2：H3.5 单层 MLP 块 + 整层（attention 块 + MLP 块）
+
+### 范围
+
+SwiGLU 的 MLP 半边：`RMSNorm → gate/up 投影 → SILU → 逐元素乘 → down 投影 → 残差`，
+`hidden=896`、`intermediate=4864`。`tests/e2e/layer_mlp.mlir`，输入输出 `[16,896]`
+（prefill 的 8 个 token、decode 的 1 个 token 都 pad 到 16 行）。
+
+### 口径（沿用 attention 节）
+
+参考两份：逐算子 fp16（`tools/layer_mlp_check.py` 的 `mlp_ref_fp16`）与纯 fp32 真值（`mlp_ref_fp32`）；
+容差 `cos ≥ 0.999`、归一化 max rel err `< 1e-2`。
+
+实测（seed=0）：
+
+| 测试 | fp16 参考 cos / err | fp32 真值 cos / err | cycle |
+| --- | --- | --- | --- |
+| MLP 块 prefill | 0.999993 / 1.51e-3 | 0.999996 / 1.63e-3 | 1658907 |
+| MLP 块 decode | 0.999999 / 1.01e-3 | 0.999999 / 1.26e-3 | 1658907 |
+| 整层 prefill（attn+mlp） | 0.999998 / 1.22e-3 | 0.999999 / 1.22e-3 | 413743 + 1658907 |
+| 整层 decode1 | 0.999999 / 1.20e-3 | 0.999999 / 1.20e-3 | 391093 + 1658907 |
+| 整层 decode2 | 0.999999 / 1.48e-3 | 0.999999 / 9.85e-4 | 391093 + 1658907 |
+
+整层 = `tests/e2e/layer_attn_{prefill,decode1,decode2}.mlir` 的输出接
+`tests/e2e/layer_mlp.mlir` 的输入，由 `tools/layer_check.py` 顺序跑两个 kernel；
+KV cache 行仍逐位一致、旧行不变。
+
+### 实现约定
+
+- **当前是两 kernel**（attention 块、MLP 块各自编译，宿主把前者的输出喂给后者），还不是单 kernel 融合。
+- MLP 没有位置/缓存依赖：prefill 和 decode 共用同一个 kernel；decode 只比第 0 行。
+- gate/up 投影在 M=16 时 `N=4864` 整块放得进 SRAM 预算（tileN=4864、tileK=16，56 个 K 块）；
+  down 投影 tileN=896、tileK=128（38 个 K 块）。
+- **编译器侧的两个修复**（MLP 的大 tile 才暴露出来的）：
+  - `elide-copies` 把 load 的 dst 换成生产者的 SRAM buffer 后，dealloc 要跟着挪到最后一次使用之后
+    （并删掉被 RAUW 重定向的 dealloc，避免同一块 buffer 被 dealloc 两次）；否则 512KB 的 SRAM
+    会被一堆"死不掉"的 152KB tile 吃光。
+  - `EclipseAllocate` 的空闲区间要合并相邻/重叠的区间：碎片会让"总量够、但没有连续块"的大 tile 分配失败。
+
+### 已知限制
+
+- 整层仍是两个 kernel、逐 op lowering：没有单 kernel 融合、层内 SRAM 编排、分算子 cycle 拆解。
+- 权重转换工具仍是脚本里的雏形（`W_swap`/`gamma_s`/`Wg,Wu,Wd` 的 fp16 布局/cos-sin 表）。
+- 这个 `[16,896]` 的 padding 约定继续沿用（padding 行的输出忽略）。

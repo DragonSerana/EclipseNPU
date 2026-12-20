@@ -21,6 +21,8 @@
 
 > v0.14 变更（2026-12）：**H3.5 单层 attention 块打通**——RMSNorm → QKV 投影 → RoPE → GQA attention（causal）→ 输出投影 → 残差，prefill 8 token（pad 到 16）+ decode 2 步（KV cache 行写回），对拍 fp16 逐算子参考与 fp32 真值都在 `cos ≥ 0.999 / err < 1e-2` 内（实测 ~1e-3），KV 行逐位一致、旧行不被改，四关（`check-eclipse` 29/29 / `check-golden` / `check-accuracy` / 新增的 `check-layer-attn`）全绿。新增的编译器能力：**lhs 广播的 batched matmul**（head-major 投影）、**跨 batch 求和的 matmul**（o_proj `Σ_h O_h·Wo_h`）、**DDR 视图链支持任意 cast/msubview 嵌套**（写进 KV cache 切片的 `subview`、decode 从 `x_norm` 第 0 行切 K/V）。剩余：SwiGLU MLP 块 + 整层拼装 + 权重转换工具 + 层内 cycle 拆解。
 
+> v0.15 变更（2026-12）：**H3.5 单层 MLP 块 + 整层两 kernel 跑通**——SwiGLU MLP（RMSNorm → gate/up 投影 → `ACT{SILU}` → 逐元素乘 → down 投影 → 残差，hidden 896 / intermediate 4864）对拍通过（prefill cos 0.999993 / err 1.51e-3，decode 0.999999 / 1.01e-3，cycle 1658907）；attention 块 + MLP 块用两个 kernel 顺序拼成整层，prefill + decode 2 步整层输出 cos ≥ 0.999998 / err ≤ 1.48e-3，KV 行逐位一致。顺带修了两个 SRAM 分配器的坑：**elide-copies 后 dealloc 要挪到最后一次使用之后**（否则大 tile 永远不回收）、**空闲区间要合并**（碎片会让大 tile 分配失败）。剩余：单 kernel 融合、权重转换工具、分算子 cycle 拆解、DDR 静态布局规划器。
+
 ## 指导原则
 
 核心技能锚点：MLIR lowering 栈（linalg / transform / memref / scf）、tiling 与调度、roofline 分析、ISA 协同设计、HIP/CK 算子调优。

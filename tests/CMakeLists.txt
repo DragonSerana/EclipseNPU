@@ -46,3 +46,17 @@ add_custom_target(check-layer-attn
   DEPENDS eclipse-opt eclipse-run
   USES_TERMINAL
 )
+
+# H3.5 单层 MLP 块（RMSNorm -> gate/up -> SILU -> 乘 -> down -> 残差）
+add_custom_target(check-layer-mlp
+  COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/layer_mlp_check.py
+  DEPENDS eclipse-opt eclipse-run
+  USES_TERMINAL
+)
+
+# H3.5 单层端到端：attention 块 + MLP 块（两个 kernel 顺序拼）
+add_custom_target(check-layer
+  COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/layer_check.py
+  DEPENDS eclipse-opt eclipse-run
+  USES_TERMINAL
+)

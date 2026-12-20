@@ -25,6 +25,8 @@
 | `ninja -C build check-golden` | `total = 11536`，no hazards；外加 argmax golden（值逐位、索引零错）与 attention golden（cos 0.999996，**PASS**） |
 | `ninja -C build check-accuracy` | **ALL PASS**（34 个 e2e 用例，含 argmax / attention / 多头 GQA / down_proj 全形状 / silu） |
 | `ninja -C build check-layer-attn` | **LAYER ATTN: ALL PASS**（H3.5 单层 attention 块：prefill + decode 2 步，KV 行逐位一致） |
+| `ninja -C build check-layer-mlp` | **LAYER MLP: ALL PASS**（SwiGLU MLP 块，prefill/decode，cycle 1658907） |
+| `ninja -C build check-layer` | **LAYER: ALL PASS**（H3.5 整层：attention 块 + MLP 块两个 kernel 顺序，prefill + decode 2 步） |
 | `ninja -C build cycle-report` | 分引擎时间账（31 case）；报告在 `docs/notes/cycle-report-h3.md` |
 
 **改动文档后先跑这三条**，别把基线弄脏。`11536` 是 H1 的历史基线，**必须永远可复现**。
@@ -34,7 +36,7 @@
 - **H1 ✅**：ISA v0.1 + cmodel + cycle 模型
 - **H2 ✅**：linalg → Eclipse 编译链 + lit + e2e + CI
 - **H3 ✅ 收口（2026-12）**：H3.1 审计、H3.2 ISA v0.2、H3.3 三算子（matmul / reduce+argmax / attention 单头+多头）、H3.4 收尾（cycle 报告 / ops-audit 定稿 / CI / H3.5 移交注记）全部完成。
-- **H3.5 进行中（2026-12）**：**单层 attention 块 ✅**（RMSNorm→QKV→RoPE→GQA→o_proj→残差；prefill 8 token + decode 2 步，KV cache 行写回，见 `tests/e2e/layer_attn_*.mlir` / `tools/layer_attn_check.py`）；**MLP 块（SwiGLU）与整层拼装未做**。下一站：
+- **H3.5 进行中（2026-12）**：**单层 attention 块 ✅**（`tests/e2e/layer_attn_*.mlir` / `tools/layer_attn_check.py`）；**SwiGLU MLP 块 ✅**（`tests/e2e/layer_mlp.mlir` / `tools/layer_mlp_check.py`）；**整层（两 kernel 顺序）✅**（`tools/layer_check.py`，prefill + decode 2 步）。**未做**：单 kernel 融合、权重转换工具、分算子 cycle 拆解、DDR 静态布局规划器。下一站：
 
 | 算子 | 状态 |
 | --- | --- |
@@ -53,10 +55,10 @@ H3.3 的三个算子（matmul / reduce+argmax / attention）全部打通，多�
    down_proj 全形状 e2e 通过，多头 e2e 升到 14/2）。
 2. ~~`ACT kind = SILU` 的编译器识别~~（2026-12 完成：两种 generic 写法都认，e2e 0 ulp）——
    ISA v0.2 的 op 清单至此全部兑现。
-3. **H3.5 单 decoder layer 端到端**：**attention 半边已通**（2026-12，见上）；
-   剩 MLP 半边（RMSNorm→gate/up 投影→SILU→逐元素乘→down 投影→残差）、整层拼装、
-   权重转换工具、层内 cycle 拆解。风险清单见 `docs/notes/design/h3.5-handoff.md`；
-   分引擎的时间账见 `docs/notes/cycle-report-h3.md`（`ninja -C build cycle-report`）。
+3. **H3.5 单 decoder layer 端到端**：attention 块 ✅、MLP 块 ✅、整层两 kernel ✅（2026-12）；
+   剩单 kernel 融合、权重转换工具、分算子 cycle 拆解、DDR 静态布局规划器。
+   风险清单见 `docs/notes/design/h3.5-handoff.md`；分引擎的时间账见 `docs/notes/cycle-report-h3.md`
+   （`ninja -C build cycle-report`）。
 
 ### attention 的落地结果（✅ 已完成，2026-12）
 
