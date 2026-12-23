@@ -190,7 +190,7 @@
 
 **结论**：M/N/K 三维 tiling 是必要项，不是可选优化。
 
-**补一半账（R2 回填，2026-10）**：上面只算了**容量**。R2 用 RTL 把**端口 + 布局**那一半也算出来了（见 `docs/notes/design/rtl-r2.md` §6）：
+**补一半账（R2 回填，2026-10）**：上面只算了**容量**。R2 用 RTL 把**端口 + 布局**那一半也算出来了（旧 R2 笔记已移除，见 `docs/spec/hardware-architecture.md` §2）：
 
 - **lhs 的 256KB 是跨步访问的**：阵列每个 k 步要读它的 16 行（`lhs[0..15][k]`），地址相差 K。而 **K=1024 是 2 的幂、bank 数 32 也是 2 的幂 → `1024 % 32 = 0`** → **这 16 个读全落同一个 bank，16 路冲突**（R2 用玩具尺寸实测：行距 128 时 16 拍；改成 129 后 1 拍）。
 - **lhs 和 rhs 不能共用同一个 bank 空间**：一个是跨步访问、一个是连续访问，撞在一起每个 bank 拿 2 个（R2 实测卡在 2 拍，padding 和 XOR 都治不了）。
@@ -231,7 +231,7 @@
 
 ## 7. 架构对照：NVDLA 抄什么、不抄什么（业内对齐的边界）
 
-> 原则：**基础设施工程实践对齐 NVDLA（出处核实见 rtl-plan §2.1），算子集对齐 LLM 时代，数据流自主决策**。不做 NVDLA 复制——它是 2017 年的 CNN 推理引擎，算子集恰好是反面教材。
+> 原则：**基础设施工程实践对齐 NVDLA（资料为 2026-09 核实，见 Git 历史版 `rtl-plan` §2.1），算子集对齐 LLM 时代，数据流自主决策**。不做 NVDLA 复制——它是 2017 年的 CNN 推理引擎，算子集恰好是反面教材。
 
 ### 7.1 NVDLA 支持 LLM 推理吗——不支持，且不是修补能救的
 
@@ -246,11 +246,11 @@
 
 | 机制 | NVDLA 做法 | 我们的对应 |
 | --- | --- | --- |
-| cmodel/RTL 双轨 + testbench 比对 | 仓库三件套：RTL + Cmodel + testbench | rtl-plan §3 Verilator co-sim |
+| cmodel/RTL 双轨 + testbench 比对 | 仓库三件套：RTL + Cmodel + testbench | `rtl-plan` §2 G3 Verilator co-sim |
 | bank 化片上缓冲 | CBUF 512KB 多 bank 喂 CMAC | R2 的 bank 化 SRAM；SRAM 容量同为 512KB |
 | 非线性 LUT：表驻片上 RAM、软件加载、硬件线性插值 | SDP/CDP LUT：X 65 项 + Y 257 项、16bit/项、指数/线性模式、越界斜率外推、统计计数器 | ACT{EXP...} + h3-plan §7/§8；两级 hybrid 是 v0.3 精度不够时的后手 |
 | RISC-V 子系统 | NV_SMALL（SiFive Freedom），做配置/监控——控制，不算子 | 暂无；v0.3 若加控制核按此定位 |
-| 硬件统计计数器 | LUT hit/miss 计数寄存器 | rtl-plan §3 性能计数器（每 opcode 占用/stall） |
+| 硬件统计计数器 | LUT hit/miss 计数寄存器 | `hardware-architecture.md` §4 的 `perf_*` 计数器（9 组） |
 | 边界行为写进合同 | LUT underflow/overflow 斜率寄存器 | accuracy.md 的 subnormal/溢出条款（同精神） |
 
 ### 7.3 不抄（算子集/数据流——时代局限 + 有意差异）
@@ -260,13 +260,13 @@
 | 卷积中心整套流水（CDMA/CBUF/CMAC/PDP/CDP） | 主线无卷积 | 全部不建；CNN 是可选项，LLM 跑通后按兴趣 |
 | 无 GEMM/REDUCE/transpose | LLM 主力算子缺位 | MATMUL 一等公民、REDUCE{MAX,SUM,SQUARE_SUM,ARGMAX}、transA/transB（§4.3/§4.4） |
 | host 直配寄存器、算子库形态、编译器弱 | 长尾算子痛苦、融合受限——正是我们自己公司的日常 | linalg 入口 + 编译器生成一切 |
-| weight-stationary 阵列（权重驻留 MAC 单元） | 阵列内权重广播网络复杂 | output-stationary 16×16（RTL R4 敲定），权重复用靠 DMA tiling |
+| weight-stationary 阵列（权重驻留 MAC 单元） | 阵列内权重广播网络复杂 | output-stationary 16×16（`hardware-architecture.md` §3.4 敲定），权重复用靠 DMA tiling |
 
 ### 7.4 LLM 时代业内有、我们还没有的（记录成决策点，不慌）
 
 | 项 | 业内状态 | 我们的决策点 |
 | --- | --- | --- |
-| decode M=1 GEMV 模式 | 专设瘦矩阵/行广播路径 | H3.5 波形量化决策（§5、rtl-plan R4） |
+| decode M=1 GEMV 模式 | 专设瘦矩阵/行广播路径 | H3.5 波形量化决策（§5、`hardware-architecture.md` §3.4） |
 | 权重流式带宽（LLM 推理是 memory-bound，权重 DMA 是主角）+ int8/W4 量化 | LLM 推理标配 | H4 roofline 出数字；int8 后置已记录 |
 | 大片上 SRAM | LLM 芯片 MB 级（Groq LPU 百 MB 级、TPU VMEM 几十 MB） | 512KB 靠 tiling 兜底——写进 roofline 叙事，是故事不是缺陷 |
 | 互联/多卡 | 规模化推理标配（NVLink/ethernet） | 远期可选项（roadmap 已记）；岗位 gap 用 DeepEP/NCCL 阅读线补 |

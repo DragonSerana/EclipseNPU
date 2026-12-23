@@ -1,4 +1,4 @@
-# EclipseNPU Roadmap v0.9
+# EclipseNPU Roadmap v0.16
 
 > 目标：从零完成一颗 NPU（ISA → 工具链 → 算子 → simulator/cmodel），在自研模拟器上跑通 Qwen2.5-0.5B，并在真硬件（AMD RDNA4，9070 XT）上验证同一套编译/tiling 方法论。
 > 方向取舍：主攻编译器 + 算子。通信不设为主线目标；多卡是 LLM 里程碑之后的远期可选项。
@@ -8,8 +8,8 @@
 > v0.5 变更：H3 的 v0.2 op 清单按算子审计大幅瘦身（逐条推导见 docs/plans/h3-plan.md）；超越函数"合同定精度、算法实验冻结"策略入册；新增模拟器演进线（v0.3 事件驱动调度 → H5 按需时钟驱动）。
 > v0.6 变更：新增 RTL 支线（docs/plans/rtl-plan.md）——定位是学习 + cycle 模型校准，非流片；cmodel 角色从"硬件本身"反转为"合同/golden"，RTL 为实现；插入 H3.2 之后、H3.3 之前做 R1–R3。
 > v0.7 变更：RTL 支线重排（rtl-plan 2026-09 调整）——单元顺序改为"先存储系统、后算术阵列"（R1 流水与反压 → R2 bank 化 SRAM 与仲裁 → R3 DMA 引擎与取指 → R4 MAC 阵列与顶层 → R5 其余执行单元按需 → R6 bit-exact 加法器可选）；定位改为与 H3.3 并行的固定预算支线，不设 gate；每层固定产出歧义清单。
-> v0.8 变更：R2 完成，回填了两条影响主线形状的结论（详见 docs/plans/rtl-plan.md 与 docs/notes/design/rtl-r2.md §6）——① **布局由编译器决定**，不是硬件自动的（packed 行主序 + 2 的幂 bank 数 = 列访问 16 路冲突，慢 16 倍；padding/swizzle 是编译器的事）；② **存储不是"一块 512KB"，是"几块专用 buffer"**，lhs 和 rhs 在同一 bank 空间会互撞。→ isa.md 内存模型与 cycle 模型已同步，ops-audit §4.2 已补上端口/布局那一半的账。
-> v0.9 变更（2026-12）：**R3.1 完成，RTL 支线预算清零、整条挂起，回主线 H3.3。** 三条结论（突发数与公式误差 0、跨行无气泡、`DMA_FIXED_OVERHEAD` 实测 7 拍 vs 模型 16 拍）已入 rtl-r3.md §6.1 与 rtl-plan §4。挂起理由不是难度，是**下一个能兑现的结论（R3.2 取指拍数）在 cmodel 里没有位置**，重启触发条件见 rtl-plan §4 R3。**主线此刻的位置：H3.3 三算子还差 argmax（无 lowering / 无 e2e）与 attention（无）。**
+> v0.8 变更：R2 完成，回填了两条影响主线形状的结论（旧 `rtl-plan` 与 `rtl-r2` 笔记均已移除，Git 历史可查；结论已并入 `docs/spec/hardware-architecture.md` §2）——① **布局由编译器决定**，不是硬件自动的（packed 行主序 + 2 的幂 bank 数 = 列访问 16 路冲突，慢 16 倍；padding/swizzle 是编译器的事）；② **存储不是"一块 512KB"，是"几块专用 buffer"**，lhs 和 rhs 在同一 bank 空间会互撞。→ isa.md 内存模型与 cycle 模型已同步，ops-audit §4.2 已补上端口/布局那一半的账。
+> v0.9 变更（2026-12）：**R3.1 完成，RTL 支线预算清零、整条挂起，回主线 H3.3。** 三条结论（突发数与公式误差 0、跨行无气泡、`DMA_FIXED_OVERHEAD` 实测 7 拍 vs 模型 16 拍）已入旧 `rtl-r3` 笔记与旧 `rtl-plan` §4（均已被 v0.16 取代，Git 历史可查）。挂起理由不是难度，是**下一个能兑现的结论（R3.2 取指拍数）在 cmodel 里没有位置**，重启触发条件见旧 `rtl-plan` §4 R3（文件已重写）。**主线此刻的位置：H3.3 三算子还差 argmax（无 lowering / 无 e2e）与 attention（无）。**
 
 > v0.10 变更（2026-12）：**H3.3 argmax 完成**——linalg 的双输出 generic（`linalg.index` + `cmpf`/`select`）被认成 `REDUCE kind=argmax`，索引走独立的 i32 SRAM 缓冲并在指令后随 DMA_STORE 写回（`cols=2*count`），手写 golden（`tests/golden/argmax.easm`）与编译器版两版都对拍 numpy，值逐位一致、索引零错。主线当前位置：H3.3 三个算子全部打通（attention 单头 + causal mask 完成，两版对拍过；编译器版 85.6% 于手写 golden，未到 90% 判据，差值拆解见 accuracy.md）。H3.3 收尾的多头/GQA 也已完成（2026-12：3D 链 + `kv_head = q_head floordiv g` 广播 + 2 头/1 KV 头 e2e，cos 0.999997；SRAM 分配器从纯 bump 改成带生命周期保护的 free-list）。**同时核对清了一笔旧账**：matmul 的"三维 tiling"实际只做了 K 一维，N/M 分块、lhs 跨 N-tile 驻留、linalg 侧转置、DDR 静态布局、K 不整除 16 的诊断五条记进 `h3-plan §5`，是 H3.5 的前置。
 
@@ -22,6 +22,8 @@
 > v0.14 变更（2026-12）：**H3.5 单层 attention 块打通**——RMSNorm → QKV 投影 → RoPE → GQA attention（causal）→ 输出投影 → 残差，prefill 8 token（pad 到 16）+ decode 2 步（KV cache 行写回），对拍 fp16 逐算子参考与 fp32 真值都在 `cos ≥ 0.999 / err < 1e-2` 内（实测 ~1e-3），KV 行逐位一致、旧行不被改，四关（`check-eclipse` 29/29 / `check-golden` / `check-accuracy` / 新增的 `check-layer-attn`）全绿。新增的编译器能力：**lhs 广播的 batched matmul**（head-major 投影）、**跨 batch 求和的 matmul**（o_proj `Σ_h O_h·Wo_h`）、**DDR 视图链支持任意 cast/msubview 嵌套**（写进 KV cache 切片的 `subview`、decode 从 `x_norm` 第 0 行切 K/V）。剩余：SwiGLU MLP 块 + 整层拼装 + 权重转换工具 + 层内 cycle 拆解。
 
 > v0.15 变更（2026-12）：**H3.5 单层 MLP 块 + 整层两 kernel 跑通**——SwiGLU MLP（RMSNorm → gate/up 投影 → `ACT{SILU}` → 逐元素乘 → down 投影 → 残差，hidden 896 / intermediate 4864）对拍通过（prefill cos 0.999993 / err 1.51e-3，decode 0.999999 / 1.01e-3，cycle 1658907）；attention 块 + MLP 块用两个 kernel 顺序拼成整层，prefill + decode 2 步整层输出 cos ≥ 0.999998 / err ≤ 1.48e-3，KV 行逐位一致。顺带修了两个 SRAM 分配器的坑：**elide-copies 后 dealloc 要挪到最后一次使用之后**（否则大 tile 永远不回收）、**空闲区间要合并**（碎片会让大 tile 分配失败）。剩余：单 kernel 融合、权重转换工具、分算子 cycle 拆解、DDR 静态布局规划器。
+
+> v0.16 变更（2026-12）：**RTL 路线升级为 v1.0 全实现**——RTL 不再挂起，新增 `docs/spec/hardware-architecture.md`（v1.0 微架构唯一真相：UB+L0A/L0B/L0C、DMA/MTE/Fixpipe、16×16 Cube、VU 真实宽度、Event Flag、9 组 perf 计数器）与 `docs/plans/pending-implementation.md`（Track A–E 实现清单），`docs/plans/rtl-plan.md` 重写为编码红线 + G1–G4 门禁 + Phase 0–5。CModel 新增 `--mode=arch`（保留 `--mode=serial` 复现 11536）。旧 R1–R3.1 学习支线的设计笔记 `rtl-r1/r2/r3.md` 从工作树移除（Git 历史可查），可复用结论已并入新微架构规格。下一步：先冻结 v0.3 ISA 编码（`pending-implementation.md` A0）。
 
 ## 指导原则
 
@@ -120,36 +122,22 @@ cycle 模型与 roofline（H2 与 H4 之间随进度推进）：
 - Done：MLIR 生成的 GEMM 在 9070 XT 上达到手写 golden 的 90%+；双后端（simulator vs. RDNA4）roofline 对比报告
 - 产出物：双后端对比报告——核心面试叙事
 
-## 模拟器演进（v0.3 触发 → H5 深化）
+## 模拟器演进（v0.3 触发 → v1.0 `--mode=arch` 落地）
 
 现状是指令记账式（total = Σ computeCycles，串行）。它撑到 H4 没问题，但 v0.2 冻结的 DMA_LOAD_ASYNC 一旦实装，并发 overlap 无法用逐条累加表达，模拟器需要升级。路线分两步，现有结构只加层不重写：
 
-- **第一步（v0.3，事件驱动 + 资源时间线）**：指令发射时向资源模型申报占用区间（MAC 阵列 / DMA 通道 / bank 端口），SYNC 是汇合点，按依赖尽早发射，总时间 = 资源时间线的 makespan。per-instruction 成本公式全部复用为资源占用内核；bank 仲裁在这一层出现。**旧记账保留为 serial 模式**（H1 基线 11536 永可复现），新模式为 pipelined 模式——两者对同一指令流的差值本身就是 overlap 收益报告。
-- **第二步（H5，按需）**：per-cycle bank 仲裁——只有当需要回答"8 bank 还是 16 bank"这类微架构问题时才建（对标公司级行为模型）。
+- **第一步（v0.3，事件驱动 + 资源时间线）**：指令发射时向资源模型申报占用区间（MAC 阵列 / DMA 通道 / bank 端口），SYNC 是汇合点，按依赖尽早发射，总时间 = 资源时间线的 makespan。per-instruction 成本公式全部复用为资源占用内核；bank 仲裁在这一层出现。**旧记账保留为 `--mode=serial`**（H1 基线 11536 永可复现），新模式为 `--mode=arch`——两者对同一指令流的差值本身就是 overlap 收益报告。具体实现见 `docs/plans/pending-implementation.md` Track B。
+- **第二步（并入 v1.0）**：per-cycle bank 仲裁与 DDR 行为模型（UB 32-bank、固定优先级、DDR 延迟 / Outstanding / Row Miss）直接作为 `--mode=arch` 的一部分，规格见 `docs/spec/hardware-architecture.md` §2–§3；不再等 H5。
 - 防大动纪律：exec() 数据通路里不许出现任何时序概念；.easm 接口不变；超越函数 LUT 化不改指令流（合同层承诺吞吐与精度，实现随便换）。EXP 查表是否驻留 SRAM（查表读参与 bank 争用）是 v0.3 的显式合同决策，见 h3-plan §8。
 
-## RTL 支线（v0.6 新增，2026-09 重排，详见 docs/plans/rtl-plan.md）
+## RTL 实现（v1.0，2026-12 起取代原 v0.6–v0.9 学习支线）
 
-- 定位：学习支线（流水线/握手/反压/存储系统的设计侧理解）+ cycle 模型校准手段，**不是流片**；只写核心单元，外围用行为级模型。
-- 关系反转：cmodel 从"硬件本身"升级为合同/golden，RTL 是实现；Verilator 挂进同一 harness，同一指令流双跑，在指令边界比对 SRAM/DDR + cycle（NVDLA cmod/RTL 双轨实践）。
-- 节奏：R1 valid/ready 流水与反压 → R2 bank 化 SRAM 与仲裁 → R3 DMA 引擎 + descriptor 取指 → R4 16×16 MAC 阵列 + 顶层跑通 H1 指令流 → R5 LUT/EWISE/REDUCE 按需 → R6 bit-exact 加法器可选。每层独立 done，独立可停。
-- 排序依据是"惩罚发生在哪"：存储系统（bank/端口/仲裁）才是惩罚的发生地，算术阵列排在它后面；done 标准是"cycle 能手算 + 波形与手算一致"，不是"与 cmodel 逐 bit 一致"。
-- 插入点：与 H3.3 并行，固定每周 ≤15%，不设 gate，不阻塞主线（原"H3.3 之前先校准"的理由不成立：H3.3 的 90% 是同一模型下的相对赛跑，fill/drain 在比值里抵消）。
-- **v0.9 变更（2026-12）：预算清零，整条支线挂起，回主线 H3.3。** 触发条件是"某个 cycle 常数需要校准"，而 R3.1 之后下一个能兑现的结论（R3.2 取指拍数）**在 cmodel 里没有位置**（`SYNC=0`、指令由 host `push`、`computeCycles` 逐条累加），做它等于测一个没处放的数。**重启触发**：见 rtl-plan §4 R3 的三条。**判断依据**：支线收益已兑现（见下面"进度"），继续投入会漂移到"往物理层钻"——BL8/双沿/两侧时钟比这类颗粒级细节是教科书知识，对目标岗位边际收益≈0，且已被 cmodel 的常量吸收。
-- 每层固定产出歧义清单（ISA/cmodel 没定义、被 RTL 逼出来的问题），回流到 isa.md 与 cmodel。
-- 与模拟器演进线的分工：模拟器演进管"系统级时序建模"（overlap/资源时间线），RTL 支线管"单元级参数校准 + 设计认知"，两者不互相替代。
-- **进度**：R1 ✅（valid/ready + skid buffer）；**R2 ✅（bank 化 SRAM + 仲裁，2026-10）**；**R3.1 ✅（DMA 单体，2026-10）**；R3.2/R3.3 挂起。
-  - done 标准达成：手算 17 拍 = RTL 17 拍（A 的跨步行距 128 与 bank 数 32 同源 → 16 路冲突）。
-  - 三种映射对照实测：行主序 17 拍 / padding 2 拍 / XOR 3 拍。
-  - **三条要记住的结论**（详见 docs/notes/design/rtl-r2.md §6.4）：
-    1. **布局是杠杆，而且必须由编译器决定** —— 硬件只看地址、分不出行和列；编译器知道语义，所以 padding/swizzle 是它的活，不是硬件的自由。
-    2. **先 padding 保底，等 R4 定了 tile 形状再上 swizzle** —— padding 不用设计但对任何 K 有效；swizzle 不浪费容量但必须为访问模式设计。布局策略要做成编译器里可替换的一档。
-    3. **存储不是"一块 512KB"，是"几块专用 buffer"** —— lhs 跨步、rhs 连续，同一 bank 空间必互撞，只能分 buffer（昇腾 L0A/L0B/L0C 的形状）。
-  - **R3.1 的三条结论**（详见 docs/notes/design/rtl-r3.md §6.1）：
-    1. 突发数与 cmodel 的 `ceil` 公式**误差 0**（四个案例：256 / 256 / 60 / 132）。
-    2. 搬运拍数 = `ceil(总bursts/2)`，**误差 0**；前提是**一拍内允许跨行**——禁止跨行会在不对齐案例上慢 9%（72 vs 66 拍）。
-    3. **`DMA_FIXED_OVERHEAD = 16` 高估 9 拍**：RTL 实测固定开销 = `3 + DDR_LATENCY`（延迟 4 → **7 拍**），**与描述符形状无关**。→ H3.4 的 cycle 报告要标注这个差值。
-  - 遗留：仲裁是固定优先级，没做轮转；swizzle 的设计留到 R4；`bank_xbar` 与 `dma` 的真实接线（现在 TB 在 C++ 里捕写口重建镜像）留到 R4 顶层。
+- 权威规格：`docs/spec/hardware-architecture.md`（v1.0 微架构唯一真相）；编码红线与四道门禁（G1 lint / G2 yosys / G3 co-sim / G4 随机反压+覆盖率+9 组计数器误差 ≤5%）见 `docs/plans/rtl-plan.md`；Track A–E 任务拆解见 `docs/plans/pending-implementation.md`。
+- 定位：CModel（`--mode=arch`）与 SystemVerilog RTL 双端实现同一微架构；RTL 由 AI 按模块规格编写，人负责架构决策、CModel 与算子/编译器。
+- 范围：Phase 0 公共底座（ISA 头 + 共享 `.easm` 解析 + DDR 行为模型 + Co-Sim harness + Yosys 脚本 + `check-rtl`）→ Phase 1 分层存储（UB + L0A/L0B/L0C + MTE/Fixpipe）→ Phase 2 控制面与 DMA → Phase 3 Cube → Phase 4 VU/SFU/Reduce → Phase 5 Qwen2.5-0.5B 单层 RTL 闭环与 `--mode=arch` 全模型调优。
+- 现有资产：R1 `rtl/pip/`、R2 `rtl/bank/`、R3.1 `rtl/dma/` 的 RTL 与独立 TB 保留；旧学习支线设计笔记 `rtl-r1/r2/r3.md` 从工作树移除（Git 历史可查）。可复用结论：UB 32-bank 映射与固定优先级仲裁、16B burst 计费、跨行无气泡、布局由编译器负责等已并入 `hardware-architecture.md` 与 `isa.md`。
+- 状态（2026-12-23）：**Phase 0 未开工**（无 `--mode` 开关、无 `rtl/common/eclipse_pkg.sv`、无 `check-rtl`）；下一步先完成 v0.3 ISA 编码冻结（A0），再做 A1–A4。
+- 与 H3.5 / v0.3 编译器优化的关系：Track D1–D4 是 H3.5 收尾，D5–D7 是 v0.3 编译器 Pass；它们与 RTL 路线并行推进，不阻塞 Phase 0。
 
 ## 可选项（主线之外）
 
@@ -167,4 +155,4 @@ cycle 模型与 roofline（H2 与 H4 之间随进度推进）：
 | H3.5 | 集成预演 | 单层对拍 + 分算子 cycle 拆解 |
 | H4 | 全栈集成 | LLM 对拍 + cycle 报告 |
 | H5 | 硬件的物理极限 | 双后端对比报告 |
-| RTL 支线 | 从顶到底的硬件理解（差异化优势） | cmodel↔RTL 逐指令对照 + 校准后的时序参数表（bit-exact 加法器为可选单元 R6） |
+| RTL 实现（v1.0） | 从 ISA 到微架构的全栈实现能力 | CModel `--mode=arch` ↔ RTL 双轨对拍 + 9 组 perf 计数器 + Qwen2.5-0.5B 单层/整机验证 |
