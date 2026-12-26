@@ -29,22 +29,26 @@
 | `ninja -C build check-eclipse` | **30/30 PASS**（lit） |
 | `ninja -C build check-golden` | `total = 11536`（H1 串行基线，**永不可变**），无 hazard；argmax / attention golden PASS |
 | `ninja -C build check-accuracy` | **ALL PASS**（34 个 e2e，含 argmax / attention / 多头 GQA / down_proj / silu） |
-| `ninja -C build check-layer-attn` | **ALL PASS**（Qwen 单层 Attention：prefill + decode 2 步，KV 行逐位一致） |
-| `ninja -C build check-layer-mlp` | **ALL PASS**（Qwen 单层 SwiGLU MLP，prefill / decode） |
+| `ninja -C build check-layer-attn` | **ALL PASS**（Qwen 单层 Attention，去 `Wqs/Wks` + QKV bias + `1/16` RMSNorm 缩放，`prefill 276760` / `decode 261264`） |
+| `ninja -C build check-layer-mlp` | **ALL PASS**（Qwen 单层 SwiGLU MLP，`1658124`） |
 | `ninja -C build check-layer` | **ALL PASS**（Attention + MLP 两 kernel 顺序拼装整层） |
+| `ninja -C build check-layer-fused` | **ALL PASS**（Attention + MLP 单 kernel 融合，`prefill 1932148` / `decode 1916652`） |
 | `ninja -C build cycle-report` | 分引擎周期统计（`docs/notes/cycle-report-h3.md`） |
+| `tools/qwen_full_run.py` | **17/17 PASS**（24 层 Qwen2.5-0.5B `prefill 128 + decode 16` 对拍 PyTorch，`docs/notes/cycle-report-qwen-full.md`） |
 
 ---
 
 ## 3. 当前进度与下一步
 
-- **已完成**：H1（ISA v0.1 + 模拟器）、H2（MLIR 编译链路 + CI）、H3（算子审计 + ISA v0.2 + matmul/argmax/attention/GQA），以及早期小 RTL 实验（`rtl/pip/`、`rtl/bank/`、`rtl/dma/`）。
-- **正在做（`roadmap.md` 阶段 1）**：单层 Qwen2.5-0.5B 已通过两 kernel 跑通，下一步先收口跑通完整 24 层 Qwen2.5-0.5B：
-  1. Attention + MLP 单 kernel 融合（减少 `Pn` 等中间结果回写 DDR）；
-  2. 正式权重转换脚本（`tools/convert_weights.py`，读 HuggingFace `safetensors`）；
-  3. 正式 DDR 静态布局规划（替换 64KB 固定步长，编译器和 `eclipse-run` 共享布局）；
-  4. 串起 embedding + 24 层 + `lm_head` + `argmax`，跑通 prefill 128 + decode 16 并对拍 PyTorch。
-- **之后顺序**：阶段 2（冻结 ISA v0.3 编码 + 架构级模拟器 `--mode=arch` + RTL 验证框架）→ 阶段 3（逐模块写并读懂完整 RTL，跑通单层 Qwen 且周期误差 ≤ 5%）→ 阶段 4（编译器接入 `L0A/L0B/L0C` 分形排布、`VU` fp32、双缓冲和基址 Decode 复用，出前后对比与 Roofline 报告）。
+- **已完成**：H1（ISA v0.1 + 模拟器）、H2（MLIR 编译链路 + CI）、H3（算子审计 + ISA v0.2 + matmul/argmax/attention/GQA）、**阶段 1（完整 24 层 Qwen2.5-0.5B 端到端跑通）**：
+  1. 权重转换 `tools/convert_weights.py`（纯标准库读 HF `safetensors`，产出 `weights.bin` 942.66 MiB + `manifest.json`，核实 `tie_word_embeddings=true` 与 QKV bias）；
+  2. 去掉 `Wqs/Wks` 双倍投影，改用 `Q1/Q2` 拆两半 RoPE（`memref.subview` → strided DMA）并补齐 QKV bias、3D row/batch 广播与 `EclipseElideCopies` 静态 subview 精确匹配；
+  3. 实测第 3–21 层巨激活导致 RMSNorm `sumsq` 溢出 fp16，阶段 1 临时加 `s=1/16` 缩放兜住（阶段 2 `VU` fp32 后移除）；
+  4. 单层 Attention + MLP 融合单 `.easm`（`check-layer-fused`）；
+  5. 正式 DDR 静态布局落地到 `eclipse_isa.h`（`CMD=0x4000_0000 16MB`、`WEIGHT=0x4100_0000 960MB`、`KV=0x7D00_0000 48MB`、`ACT=0x8000_0000 1GB`，4KB 对齐）+ `tools/plan_ddr_layout.py` + `eclipse-run --load`，全部 golden 和测试已迁移；
+  6. `tools/qwen_full_run.py`（chunked prefill 128 + decode 16 + `final_norm` + `lm_head` + `argmax`）对拍 PyTorch **17/17 top-1 命中**（`cos >= 0.99993`、`err <= 7.98e-3`），首份全模型周期与对拍报告见 `docs/notes/cycle-report-qwen-full.md`（`DMA_LOAD` + `MATMUL` 占 98.4%–98.6%）。
+- **下一步（`roadmap.md` 阶段 2）**：冻结 ISA v0.3 编码（写入 `docs/spec/isa.md`）+ 共享参数与 RTL 验证框架 + 架构级模拟器 `--mode=arch`。
+- **之后顺序**：阶段 3（逐模块写并读懂完整 RTL，跑通单层 Qwen 且周期误差 ≤ 5%）→ 阶段 4（编译器接入 `L0A/L0B/L0C` 分形排布、`VU` fp32 去掉 `1/16` 缩放、双缓冲和基址 Decode 复用，出前后对比与 Roofline 报告）。
 - **暂不进主线**：AMD 9070 XT（HIP/ROCDL）、int8 量化、多卡模拟均已挪到可选。
 
 ### 几个已经踩过、后续要记住的约定

@@ -1,9 +1,18 @@
-# Qwen2.5-0.5B 全模型周期报告（阶段 1，v0.2 串行口径）
+# Qwen2.5-0.5B 全模型周期与对拍报告（阶段 1，v0.2 串行口径）
 
-- 配置：`prefill=128`（pad `16`），`decode=16`，`max_seq=256`
-- 权重：`weights.bin` 942.66 MiB（`tie_word_embeddings=true`，无 `Wqs/Wks`）
+- 配置：`prefill=128`（chunk `16`，8 块），`decode=16`，`max_seq=256`
+- 权重：`weights.bin` 942.66 MiB（`tie_word_embeddings=true`，无 `Wqs/Wks`，`Q1/Q2` 拆两半 RoPE + QKV bias）
 - Prefill 总周期：**`394,352,134`**（实测 simulator: `394,362,438`）
 - Decode 单步周期：**`56,807,446`**（16 步均值: `56,882,262`）
+
+## PyTorch 对拍精度（原始 HF BF16 → FP32 参考）
+
+| 用例 | Logits Cosine | Max Rel Err | Top-5 Overlap | Teacher-forced Top-1 命中 | 生成样例 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `prefill=8 + decode=4` | `0.99985 ~ 1.0000` | `3.31e-3 ~ 1.10e-2` | `5 / 5` | **`5 / 5`** | `. I have a problem` |
+| `prefill=128 + decode=16` | `0.99993 ~ 1.0000` | `2.59e-3 ~ 7.98e-3` | `5 / 5` | **`17 / 17`** | `Hello world, this is a testiztd. A answer a made of theHello` |
+
+*(注：`prefill=128` 使用固定 16-token 重复 prompt，NPU 与 PyTorch 逐 token 完全一致。)*
 
 ## 分算子周期拆解
 

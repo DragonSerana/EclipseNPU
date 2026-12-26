@@ -60,3 +60,10 @@ add_custom_target(check-layer
   DEPENDS eclipse-opt eclipse-run
   USES_TERMINAL
 )
+
+# 阶段 1 单层融合：attention + MLP 合并成单个 .easm（prefill + decode1/2）
+add_custom_target(check-layer-fused
+  COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/layer_fused_check.py
+  DEPENDS eclipse-opt eclipse-run
+  USES_TERMINAL
+)

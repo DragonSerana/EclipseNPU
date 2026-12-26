@@ -17,7 +17,7 @@
 | **H1：ISA v0.1 + 模拟器** | 完成 | 6 条基础指令 + C++ 模拟器 + 串行周期模型；手写 128×128 matmul 对拍 PyTorch 通过（历史基线 `total = 11536`） |
 | **H2：MLIR 编译主链路** | 完成 | `Eclipse` 方言 + `bufferize → convert → elide-copies → canonicalize → allocate → to-easm` 管线；接入 lit、e2e 对拍、hazard 检查和 CI |
 | **H3：ISA v0.2 + 核心算子** | 完成 | 完成 Qwen2.5-0.5B 算子审计，冻结 v0.2（加 `SUB/MUL/DIV`、广播、`EXP/RSQRT/SILU`、`REDUCE/ARGMAX`、`transA/transB`、2GB DDR）；matmul（K/N 分块）、argmax、单头与多头 GQA attention 全部打通。同期完成早期小 RTL 实验（`rtl/pip`、`rtl/bank`、`rtl/dma`），摸清了 bank 冲突与 DMA 突发规律 |
-| **H3.5：Qwen 单层端到端** | 进行中 | 单层 Attention 块（RMSNorm + QKV + RoPE + GQA causal attention + o_proj + 残差，prefill + decode 2 步 KV cache 写回）和 SwiGLU MLP 块均已对拍通过；整层目前以两 kernel 顺序拼装跑通，待单 kernel 融合和权重转换收尾 |
+| **阶段 1：Qwen2.5-0.5B 端到端** | **完成** | 去掉 `Wqs/Wks` 改用 `Q1/Q2` RoPE + 补齐 QKV bias + `EclipseElideCopies` 静态 subview 匹配 + 单层融合（`check-layer-fused`）；`tools/convert_weights.py`（942.66 MiB `weights.bin`，核实 `tie_word_embeddings=true`）；统一正式 DDR 静态布局（`CMD 16MB / WEIGHT 960MB / KV 48MB / ACT 1GB`，4KB 对齐）与 `plan_ddr_layout.py`；`tools/qwen_full_run.py` 跑通 chunked prefill 128 + decode 16（`17/17` top-1 命中 PyTorch，实测第 3–21 层巨激活导致 fp16 `sumsq` 溢出，阶段 1 暂用 `1/16` 缩放兜住），报告见 `docs/notes/cycle-report-qwen-full.md` |
 
 ### 不可破坏的回归基线（每次改动前先跑）
 
@@ -26,20 +26,21 @@ ninja -C build check-eclipse     # 30/30 lit PASS
 ninja -C build check-golden      # H1 串行 total = 11536 不变 + argmax/attention golden
 ninja -C build check-accuracy    # 34 个 e2e ALL PASS
 ninja -C build check-layer       # Qwen 单层 prefill + decode PASS
+ninja -C build check-layer-fused # Qwen 单层融合（single .easm）PASS
 ```
 
 ---
 
 ## 3. 后续计划（分 4 个阶段）
 
-### 阶段 1：跑通完整 Qwen2.5-0.5B（优先拿到端到端成果）
+### 阶段 1：跑通完整 Qwen2.5-0.5B（已完成）
 
-先把现有 v0.2 编译链和模拟器收口，跑出真正的 24 层 Qwen2.5-0.5B 推理结果：
+已用现有 v0.2 编译链和模拟器跑通 24 层 Qwen2.5-0.5B 推理并对齐 PyTorch（详见 `docs/notes/cycle-report-qwen-full.md`）：
 
-1. **单层单 kernel 融合**：把 Attention 块和 MLP 块合成一个 `.easm`，做好层内 SRAM 复用，消除 `Pn` 等中间结果不必要的 DDR 往返。
-2. **正式权重转换工具（`tools/convert_weights.py`）**：直接读取 HuggingFace `safetensors`，产出项目用的 fp16 权重（含 `W_swap`、`gamma_s`、Q scale 折叠、RoPE cos/sin 表）。
-3. **正式 DDR 静态布局**：替代当前的 64KB 顺序步长，由编译器和 `eclipse-run` 共享布局表，统一分配权重、激活、embedding 和 KV cache。
-4. **24 层整模型对拍**：补齐 embedding + 24 层 + `lm_head` + `argmax`，跑通 prefill 128 + decode 16，logits/输出与 PyTorch fp16 对拍达标（`cos >= 0.999`，`err < 1e-2`），输出第一份全模型分算子周期报告。顺带用真实权重实测 Qwen2.5 巨激活是否会触发 fp16 溢出，作为阶段 2 是否同时打开 `bf16` 的依据。
+1. **单层单 kernel 融合**：已完成（`tests/e2e/layer_{prefill,decode1,decode2}.mlir` + `check-layer-fused`，`EclipseElideCopies` 支持静态 subview 精确匹配，store 降 54%）。
+2. **正式权重转换工具（`tools/convert_weights.py`）**：已完成（纯标准库读 HF `safetensors`，核实 `tie_word_embeddings=true` 与 QKV bias，产出 `weights.bin` 942.66 MiB + `manifest.json`）。
+3. **正式 DDR 静态布局**：已完成（`eclipse_isa.h` 统一定义 `CMD/WEIGHT/KV/ACT` 四分区与 4KB 对齐，`plan_ddr_layout.py` 生成 `layout.json`，全部 golden 与测试已迁移）。
+4. **24 层整模型对拍**：已完成（`tools/qwen_full_run.py` chunked prefill 128 + decode 16，`17/17` top-1 命中，`cos >= 0.99993`，`err <= 7.98e-3`）。实测确认第 3–21 层存在 `max|x| ≈ 1725` 巨激活导致 RMSNorm `sumsq` 溢出 fp16，为阶段 2 开启 `VU` fp32 模式提供了直接依据。
 
 ### 阶段 2：ISA v0.3 定稿 + 架构级模拟器（`--mode=arch`）
 

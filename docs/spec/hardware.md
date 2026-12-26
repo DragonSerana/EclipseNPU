@@ -88,9 +88,10 @@
 | **L0A** | `0x1008_0000 - 0x1008_FFFF` | 64 KB | 16 Bank × 4KB，2B/Bank，1R1W | `Cube` 左矩阵（A）专用缓存，16×16 块内列连续，32B/拍 无冲突 |
 | **L0B** | `0x1009_0000 - 0x1009_FFFF` | 64 KB | 16 Bank × 4KB，2B/Bank，1R1W | `Cube` 右矩阵（B）专用缓存，16×16 块内行连续，32B/拍 无冲突 |
 | **L0C (ACC)** | `0x100A_0000 - 0x100A_FFFF` | 64 KB | 16 Bank × 4KB，4B/Bank，1R1W | `Cube` 专用 fp32 累加区（16,384 个 fp32，可放 128×128 或双缓冲 2×64×128） |
-| **DDR 旧命令区（兼容）** | `0x4000_0000 - 0x4000_FFFF` | 64 KB | 外部 DDR 低 64KB | 保留给 v0.2 存量测试兼容 |
-| **DDR 数据区** | `0x4001_0000 - 0xBEFF_FFFF` | ~2 GB | 外部 DDR 数据区 | 模型权重（Qwen2.5-0.5B fp16 约 1.14GB）、激活、KV Cache |
-| **DDR v0.3 命令区** | `0xBF00_0000 - 0xBFFF_FFFF` | 16 MB | 外部 DDR 顶部 16MB | 存放完整模型指令流与顺序紧邻的描述符（解决 64KB 装不下 24 层的问题，同时不破坏 `0x4001_0000` 旧基址） |
+| **DDR 命令区** | `0x4000_0000 - 0x40FF_FFFF` | 16 MB | 外部 DDR 低 16MB | 存放完整模型指令流与顺序紧邻的描述符（`DDR_CMD_BASE`） |
+| **DDR 权重区** | `0x4100_0000 - 0x7CFF_FFFF` | 960 MB | 外部 DDR 权重常驻区 | `weights.bin`（Qwen2.5-0.5B fp16 实测 942.66 MiB，`tie_word_embeddings=true`，无 `Wqs/Wks`） |
+| **DDR KV Cache 区** | `0x7D00_0000 - 0x7FFF_FFFF` | 48 MB | 外部 DDR KV 槽位区 | 24 层固定 `cacheK/V` 槽位（`max_seq=256` 仅占 3 MiB） |
+| **DDR 激活与工作区** | `0x8000_0000 - 0xBFFF_FFFF` | 1 GB | 外部 DDR 激活区 | `hidden_a/b` 乒乓、`logits`、`layer_scratch` 及单测输入输出（4KB 对齐） |
 
 ### UB 的 Bank 映射与仲裁
 

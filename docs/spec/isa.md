@@ -29,8 +29,10 @@
 ## 内存模型
     SRAM 0x10000000 - 0x10080000 共512KB
     DDR 0x40000000 - 0xC0000000 共2G
-        0x40000000 - 0x4000FFFF  命令队列区（64KB）：指令流 + descriptor，host 写入，NPU 取指
-        0x40010000 - 0xBFFFFFFF  数据区：tensor 数据
+        0x40000000 - 0x40FFFFFF  命令描述符区（16MB）：指令流 + descriptor，host 写入，NPU 取指
+        0x41000000 - 0x7CFFFFFF  权重常驻区（960MB）：weights.bin
+        0x7D000000 - 0x7FFFFFFF  KV Cache 区（48MB）：24 层固定 cacheK/V 槽位
+        0x80000000 - 0xBFFFFFFF  激活与工作区（1GB）：4KB 对齐 tensor 数据（见 runtime/include/eclipse_isa.h）
     字节对齐，tensor在内存上16字节对齐，编译器保证sramAddr/ddrAddr都是16字节对齐。
     内存控制器按照16Byte突发，突发必须是16的倍数，如果地址不是16的倍数，需要突发两次，如果没有地址对齐，比如地址落在了0x0e的位置，如果后面一个数据有16byte，之前一次突发就能拿到，现在要两次
     计算指令（MATMUL/ELEMENTWISE/ACT/REDUCE）的操作数在 SRAM 中必须 packed（行连续）存储；只有 DMA 支持 stride。
@@ -352,7 +354,7 @@
 > v0.2 指令编码与语义保持冻结不变。以下扩展在 v0.3 增量引入，不破坏现有 `.easm` 与测试基线。
 > 状态：以下为扩展方向，opcode 编号与 descriptor 字段偏移在 `docs/plans/roadmap.md` 阶段 2 正式冻结。
 
-1. **片上专用缓存扩展与 16×16 分形排布**：保留 UB（`0x1000_0000`，512KB，行主序 `ND`）不变；新增 `L0A`（`0x1008_0000`，64KB，16×16 块内列连续）、`L0B`（`0x1009_0000`，64KB，16×16 块内行连续）、`L0C / ACC`（`0x100A_0000`，64KB，fp32），片上总容量 704KB。`MATMUL` 按操作数地址自动区分 UB 兼容模式与 L0A/L0B/L0C 原生 fp32 累加模式。DDR 顶部 `0xBF00_0000 - 0xBFFF_FFFF` 划出 16MB 作为 v0.3 命令区（低端 64KB 保留给 v0.2 旧测试兼容）。
+1. **片上专用缓存扩展与 16×16 分形排布**：保留 UB（`0x1000_0000`，512KB，行主序 `ND`）不变；新增 `L0A`（`0x1008_0000`，64KB，16×16 块内列连续）、`L0B`（`0x1009_0000`，64KB，16×16 块内行连续）、`L0C / ACC`（`0x100A_0000`，64KB，fp32），片上总容量 704KB。`MATMUL` 按操作数地址自动区分 UB 兼容模式与 L0A/L0B/L0C 原生 fp32 累加模式。DDR 统一采用 `eclipse_isa.h` 的静态分区：`CMD=0x4000_0000 (16MB)`、`WEIGHT=0x4100_0000 (960MB)`、`KV=0x7D00_0000 (48MB)`、`ACT=0x8000_0000 (1GB)`（4KB 对齐，存量 golden 与测试已全部迁移）。
 2. **片上搬运与写回指令（MTE / Fixpipe）**：
    - `MTE_LOAD`：`UB → L0A/L0B` 2D 搬运，随路完成 `ND → 16×16 分形块` 重排，并支持 `transpose_16x16` 标志位。
    - `FIXPIPE_STORE`：`L0C(fp32) → UB`，支持输出 `fp16`（RNE 舍入，可选融合 bias/ReLU）或原样输出 `fp32`。
