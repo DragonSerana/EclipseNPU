@@ -106,14 +106,17 @@ docs/        specs, plans, reports, notes
 
 1. **Finish Qwen2.5-0.5B end-to-end** — single-layer fusion, safetensors weight converter, static
    DDR layout, full 24-layer prefill + decode verified against PyTorch.
-2. **ISA v0.3 & architecture-level simulator (`--mode=arch`)** — UB + `L0A`/`L0B`/`L0C` buffer
-   hierarchy, `MTE`/`Fixpipe` with 16×16 transpose, async event sync, minimal scalar frontend
-   (`Sequencer`), 4-queue concurrency, UB 32-bank conflict & DDR latency modeling.
+2. **ISA v0.3 & architecture-level simulator (`--mode=arch`)** — UB + `L0A`/`L0B`/`L0C` 16×16
+   fractal buffer hierarchy, `MTE`/`Fixpipe` (packing/transpose + fp16/fp32 writeback), `VU`
+   fp16/fp32 mixed precision + `CAST` (64-entry LUT `EXP`/`RSQRT`/`RCP`), byte-addressed DMA with
+   `dtype` support, `base[0..7]` relocation registers, 16 MB command region, unified
+   `SET_EVENT`/`WAIT_EVENT` sync, and discrete-event 4-queue concurrency + bank-conflict modeling.
 3. **Full SystemVerilog RTL** — build and co-simulate all subsystems (FP units, banked UB/L0
-   buffers, `Sequencer` + DMA, 16×16 `Cube`, `VU`/SFU/reduce, top-level with perf counters) through
-   a full Qwen2.5-0.5B single layer.
-4. **Hardware-aware compiler optimizations** — buffer-hierarchy lowering, double-buffered async DMA
-   scheduling, scalar-parameterized decode, and full-model performance comparison.
+   buffers, `Sequencer` + DMA, 16×16 `Cube`, `VU`/SFU/reduce/`CAST`, top-level with perf counters)
+   through a full Qwen2.5-0.5B single layer.
+4. **Hardware-aware compiler optimizations** — L0 fractal buffer lowering, mixed-precision
+   normalization/softmax, compiler-decomposed `SILU`, double-buffered async scheduling,
+   base-register decode reuse, and full-model Prefill vs. Decode roofline analysis.
 
 (Optional later: AMD RDNA4 HIP GEMM + roofline comparison, int8 quantization.)
 

@@ -13,7 +13,7 @@
 
 - **项目**：个人求职项目（主攻 **AI 编译器 / 算子开发**），从零做 NPU 的 ISA + MLIR 编译器 + C++ 模拟器 + SystemVerilog RTL，跑通 **Qwen2.5-0.5B** 并和 PyTorch 对拍。保留完整 RTL 是为了吃透底层硬件规律，反哺算子与编译器优化。
 - **沟通风格**：中文，短、直接、说人话；**禁止**堆 AI 套话（如“唯一真相/硬门禁/双轨/底座/锚点”）。
-- **统一命名**：片上存储叫 `UB`（对应 v0.2 的 512KB 主 SRAM）、`L0A / L0B / L0C`；搬运叫 `DMA`、`MTE / Fixpipe`（`MTE_LOAD` / `FIXPIPE_STORE`）；计算叫 `TU / Cube`、`VU`；控制叫 `Scalar Frontend / Sequencer`；同步叫 `SYNC`、`SET_EVENT / WAIT_EVENT`。
+- **统一命名与关键约定**：片上存储叫 `UB`（对应 v0.2 的 512KB 主 SRAM）、`L0A / L0B / L0C`（16×16 分形排布）；搬运叫 `DMA`（v0.3 按字节计量 + 预留 `dtype`）、`MTE / Fixpipe`（`MTE_LOAD` 做 `ND → 16×16` 重排/转置，`FIXPIPE_STORE` 支持写回 fp16/fp32）；计算叫 `TU / Cube`、`VU`（支持 fp16/fp32 + `CAST`，SFU 只留 `EXP/RSQRT/RCP`，`SILU` 由编译器拼接）；控制叫 `Scalar Frontend / Sequencer`（8 个只读基址寄存器 `base[0..7]`，不做硬件分支跳转，命令区扩至 16MB）；同步只留 `SYNC` + `SET_EVENT / WAIT_EVENT`；模拟器功能层与事件驱动时序层严格分离。
 - **分工与节奏**：
   - 编译器 / 算子 / 模拟器主线：先讲清楚目标和思路，由用户自己实现，AI 负责看问题和 review。
   - RTL：由 AI 按 `docs/spec/hardware.md` 写模块和单测，**每次只推一个小模块**，用户逐行读懂并验收。
@@ -44,7 +44,7 @@
   2. 正式权重转换脚本（`tools/convert_weights.py`，读 HuggingFace `safetensors`）；
   3. 正式 DDR 静态布局规划（替换 64KB 固定步长，编译器和 `eclipse-run` 共享布局）；
   4. 串起 embedding + 24 层 + `lm_head` + `argmax`，跑通 prefill 128 + decode 16 并对拍 PyTorch。
-- **之后顺序**：阶段 2（冻结 ISA v0.3 编码 + 架构级模拟器 `--mode=arch` + RTL 验证框架）→ 阶段 3（逐模块写并读懂完整 RTL，跑通单层 Qwen 且周期误差 ≤ 5%）→ 阶段 4（编译器接入 `L0A/L0B/L0C`、双缓冲和标量 Decode 复用，出前后对比报告）。
+- **之后顺序**：阶段 2（冻结 ISA v0.3 编码 + 架构级模拟器 `--mode=arch` + RTL 验证框架）→ 阶段 3（逐模块写并读懂完整 RTL，跑通单层 Qwen 且周期误差 ≤ 5%）→ 阶段 4（编译器接入 `L0A/L0B/L0C` 分形排布、`VU` fp32、双缓冲和基址 Decode 复用，出前后对比与 Roofline 报告）。
 - **暂不进主线**：AMD 9070 XT（HIP/ROCDL）、int8 量化、多卡模拟均已挪到可选。
 
 ### 几个已经踩过、后续要记住的约定
@@ -72,7 +72,7 @@
 **当前模拟器常量（`runtime/include/eclipse_isa.h`，v0.2 串行口径）**：
 `DMA_BYTES_PER_CYCLE=32`、`DMA_BURST_BYTES=16`、`DMA_FIXED_OVERHEAD=16`、`MAC_PER_CYCLE=256`、`ELEM_PER_CYCLE=128`、`SFU_ELEM_PER_CYCLE=32`、`REDUCE_TREE_STEPS=7`、`ARGMAX_ELEM_PER_CYCLE=64`、`SRAM_SIZE=512KB`、`DDR_SIZE=2GB`。
 
-**v0.3 / RTL 硬件参数**：见 `docs/spec/hardware.md`（UB 512KB 32-bank + L0A/L0B/L0C 各 64KB、TU/Cube 16×16、VU 16 路 EWISE / 8 路 SFU / 16 路归约等）。
+**v0.3 / RTL 硬件参数**：见 `docs/spec/hardware.md`（UB 512KB 32-bank + L0A/L0B/L0C 各 64KB 分形排布、16MB 命令区、`base[0..7]` 基址寄存器、TU/Cube 16×16、VU 16 fp16 / 8 fp32 路 EWISE + 8/4 路 SFU (`EXP/RSQRT/RCP`) + `CAST` + 16/8 路归约等）。
 
 **Qwen2.5-0.5B 超参**：`hidden=896`、`intermediate=4864`、`24 layers`、`14 Q / 2 KV`（GQA 7:1）、`head_dim=64`、`vocab=151936`。
 

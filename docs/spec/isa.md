@@ -76,10 +76,8 @@
 2. DMA_STORE
     同DMA_LOAD
 
-3. DMA_LOAD_ASYNC / WAIT  （v0.2 仅冻结编码，不写编译器支持）
-    DMA_LOAD 的可异步版本：携带 tag 标记，不与之前的指令同步排队；
-    WAIT(tag) 等到该 tag 的异步搬运完成。用于双缓冲，用计算掩盖搬运。
-    opcode 编号已预留；v0.2 不实现调度，编译器暂不使用。
+3. DMA_LOAD_ASYNC / WAIT  （已由 v0.3 的事件同步取代）
+    v0.2 曾预留的异步 DMA 占位；v0.3 起所有后端队列默认异步，统一改用 SET_EVENT / WAIT_EVENT + SYNC，不再新增这套重复指令。
 
 4. MATMUL
     dst, lhs, rhs output/input1/input2 addr
@@ -354,9 +352,13 @@
 > v0.2 指令编码与语义保持冻结不变。以下扩展在 v0.3 增量引入，不破坏现有 `.easm` 与测试基线。
 > 状态：以下为扩展方向，opcode 编号与 descriptor 字段偏移在 `docs/plans/roadmap.md` 阶段 2 正式冻结。
 
-1. **片上专用缓存扩展**：保留 UB（`0x1000_0000`，512KB）不变；新增 `L0A`（`0x1008_0000`，64KB）、`L0B`（`0x1009_0000`，64KB）、`L0C / ACC`（`0x100A_0000`，64KB，fp32），片上总容量 704KB。`MATMUL` 按操作数地址自动区分 UB 兼容模式与 L0A/L0B/L0C 原生 fp32 累加模式。
+1. **片上专用缓存扩展与 16×16 分形排布**：保留 UB（`0x1000_0000`，512KB，行主序 `ND`）不变；新增 `L0A`（`0x1008_0000`，64KB，16×16 块内列连续）、`L0B`（`0x1009_0000`，64KB，16×16 块内行连续）、`L0C / ACC`（`0x100A_0000`，64KB，fp32），片上总容量 704KB。`MATMUL` 按操作数地址自动区分 UB 兼容模式与 L0A/L0B/L0C 原生 fp32 累加模式。DDR 顶部 `0xBF00_0000 - 0xBFFF_FFFF` 划出 16MB 作为 v0.3 命令区（低端 64KB 保留给 v0.2 旧测试兼容）。
 2. **片上搬运与写回指令（MTE / Fixpipe）**：
-   - `MTE_LOAD`：`UB → L0A/L0B` 2D 搬运，支持 `transpose_16x16` 标志位。
-   - `FIXPIPE_STORE`：`L0C(fp32) → UB(fp16)` RNE 舍入写回，可选随路融合 bias/ReLU。
-3. **事件同步**：新增 8 个硬件事件槽 `e0..e7`，引入 `SET_EVENT(engine, id)` 与 `WAIT_EVENT(engine, id)`，支持 DMA / MTE / Cube / VU 间双缓冲并发；`SYNC` 保留作全机屏障。
-4. **Scalar Frontend / Sequencer 标量寄存器**：新增 16 个 32 位标量寄存器 `s0..s15`（`s0=0`）及 `S_MOVI / S_ADDI / S_MULI / S_ADD / S_BNE`，允许 DMA / MTE 描述符地址按 `base + s[reg]` 叠加偏移，使单份 Qwen Decode 指令流可跨 `pos` 复用。
+   - `MTE_LOAD`：`UB → L0A/L0B` 2D 搬运，随路完成 `ND → 16×16 分形块` 重排，并支持 `transpose_16x16` 标志位。
+   - `FIXPIPE_STORE`：`L0C(fp32) → UB`，支持输出 `fp16`（RNE 舍入，可选融合 bias/ReLU）或原样输出 `fp32`。
+3. **事件同步（统一取代 `DMA_LOAD_ASYNC / WAIT`）**：所有后端队列（`DMA_Q / MTE_Q / CUBE_Q / VEC_Q`）默认异步执行；新增 8 个硬件事件槽 `e0..e7`，引入 `SET_EVENT(engine, id)` 与 `WAIT_EVENT(engine, id)` 支持引擎间双缓冲并发；`SYNC` 保留作全机屏障。
+4. **基址偏移寄存器（取代硬件分支循环）**：新增 8 个 32 位只读基址寄存器 `base[0..7]`（`base[0]=0`，由 Host 每步 Decode 前写入新偏移），DMA / MTE 描述符携带 `baseRegId`，前端发射入队列时当拍计算 `addr + base[baseRegId]` 并锁存，使单份 Qwen Decode 指令流可跨 `pos` 复用，不做硬件循环跳转。
+5. **按字节 DMA、混合精度与原语精简**：
+   - DMA 宽度改为 `rowBytes`（按字节，兼容旧 `.easm` 的 `cols`）；描述符统一预留 2-bit `dtype`（`0=fp16, 1=bf16, 2=fp32, 3=int8`），且硬件结构体一律禁用 `bool`（标志位收口到 `uint32_t flags`）。
+   - `VU`（EWISE / SFU / REDUCE）支持 `fp16` 与 `fp32` 输入输出，并新增轻量 `CAST`（`fp16 ↔ fp32`）以解决 Qwen 巨激活溢出；`EWISE` 增加标量立即数模式省掉常量小 DMA。
+   - SFU 硬件原语收敛为 `EXP / RSQRT / RCP`（64 项分段线性 LUT），v0.3 的 `SILU` 由编译器用 `VU` 原语在 `UB` 内拼接（v0.2 的 `ACT{SILU}` 仅在兼容模式保留）。
