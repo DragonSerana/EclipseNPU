@@ -6,9 +6,9 @@
 // batch 维的 3D DDR 视图按 batch 切成 2D rank-reduced subview，地址靠 packed stride 推。
 // IR: scf.for
 // IR: eclipse.matmul
-// 4 个 batch → 4 条 MATMUL；最后一个 batch 的 store 落在 0x40030000 + 3*2048 上。
+// 4 个 batch → 4 条 MATMUL；最后一个 batch 的 store 落在 0x80002000 + 3*2048 上。
 // EASM-COUNT-4: MATMUL {{.*}}M=32 N=32 K=16
-// EASM: DMA_STORE {{.*}}ddr=0x40031800
+// EASM: DMA_STORE {{.*}}ddr=0x80003800
 
 func.func @batch_matmul_4x32(%A: tensor<4x32x16xf16>, %B: tensor<4x16x32xf16>)
     -> tensor<4x32x32xf16> {

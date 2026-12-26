@@ -19,9 +19,9 @@ static constexpr uint32_t A_SRAM = SRAM_ADDR + 0x0;
 static constexpr uint32_t B_SRAM = SRAM_ADDR + 128 * 128 * DTYPE_SIZE;
 static constexpr uint32_t C_SRAM = SRAM_ADDR + 128 * 128 * DTYPE_SIZE * 2;
 
-static constexpr uint32_t A_DDR = DDR_ADDR + 0x10000;
-static constexpr uint32_t B_DDR = DDR_ADDR + 0x20000;
-static constexpr uint32_t C_DDR = DDR_ADDR + 0x30000;
+static constexpr uint32_t A_DDR = DDR_ACT_BASE;
+static constexpr uint32_t B_DDR = DDR_ACT_BASE + 0x8000;
+static constexpr uint32_t C_DDR = DDR_ACT_BASE + 0x10000;
 
 static void pushDmaLoad(Simulator &sim, uint32_t sramAddr, uint32_t ddrAddr,
                         uint32_t cow, uint32_t col, uint32_t srcStride,

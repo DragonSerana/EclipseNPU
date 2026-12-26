@@ -21,12 +21,10 @@ namespace mlir::eclipse {
 
 namespace {
 
-/// DDR 每块之间按"实际大小向上取整到 ddrStride"前进；小于 stride 的仍占一格。
-/// 之前固定 stride，>64KB 的 tensor 会盖住下一块（down_proj 的 B 是 8.7MB）。
-uint32_t ddrStepFor(MemRefType type, uint32_t stride) {
+/// DDR 每块按 4KB 对齐前进（与 eclipse_runtime::alignUpDDR 一致）。
+uint32_t ddrStepFor(MemRefType type) {
   uint64_t bytes = type.getNumElements() * type.getElementTypeBitWidth() / 8;
-  uint64_t rounded = (bytes + stride - 1) / stride * stride;
-  return static_cast<uint32_t>(std::max<uint64_t>(rounded, stride));
+  return ::eclipse_runtime::alignUpDDR(bytes);
 }
 
 class EclipseAllocate : public impl::EclipseAllocateBase<EclipseAllocate> {
@@ -35,9 +33,11 @@ public:
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    // ddr 地址从 DDR_ADDR + cmdArea 开始，避开命令描述符区（默认 64KB 兼容历史 golden）。
-    uint32_t curDdrAddr = ::eclipse_runtime::DDR_ADDR + cmdArea;
-    const uint32_t ddrStride = 0x10000;
+    // 激活与临时缓冲统一从 DDR_ACT_BASE 起按 4KB 对齐（模块可选 eclipse.ddr_scratch_base 指定起点）；
+    // 已有显式 eclipse.ddr_addr 的参数直接保留。
+    uint32_t curDdrAddr = ::eclipse_runtime::DDR_ACT_BASE;
+    if (auto sb = module->getAttrOfType<IntegerAttr>("eclipse.ddr_scratch_base"))
+      curDdrAddr = static_cast<uint32_t>(sb.getInt());
 
     OpBuilder builder_ctx(&getContext());
     module.walk([&](func::FuncOp funcOp) {
@@ -46,10 +46,12 @@ public:
         auto memType = mlir::dyn_cast<MemRefType>(argType);
         if (!memType)
           continue;
+        if (funcOp.getArgAttr(i, "eclipse.ddr_addr"))
+          continue;
 
         auto addrAttr = builder_ctx.getI64IntegerAttr(curDdrAddr);
         funcOp.setArgAttr(i, "eclipse.ddr_addr", addrAttr);
-        curDdrAddr += ddrStepFor(memType, ddrStride);
+        curDdrAddr += ddrStepFor(memType);
       }
 
       if (curDdrAddr >
@@ -218,7 +220,7 @@ public:
       } else {
         auto addrAttr = builder_ctx.getI64IntegerAttr(curDdrAddr);
         alloc->setAttr("eclipse.ddr_addr", addrAttr);
-        curDdrAddr += ddrStepFor(memType, ddrStride);
+        curDdrAddr += ddrStepFor(memType);
       }
     }
   }

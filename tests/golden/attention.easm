@@ -1,12 +1,12 @@
 # 手写 golden：单头 attention（seq=128, d=64, scale 已折进 Q）+ causal mask，8 条指令。
-# 输入由 eclipse-run 写在 0x40010000 起（Q/K/V 各 16KB，mask 32KB）；输出 O 在 0x40050000。
-DMA_LOAD        desc=0x40000100 sram=0x10000000 ddr=0x40010000 rows=128 cols=64 srcStride=128 dstStride=128
-DMA_LOAD        desc=0x40000140 sram=0x10004000 ddr=0x40020000 rows=128 cols=64 srcStride=128 dstStride=128
-DMA_LOAD        desc=0x40000400 sram=0x10008000 ddr=0x40030000 rows=128 cols=64 srcStride=128 dstStride=128
+# 输入从 DDR_ACT_BASE（0x80000000）起按 4KB 对齐（Q/K/V 各 16KB，mask 32KB）；输出 O 在 0x80014000。
+DMA_LOAD        desc=0x40000100 sram=0x10000000 ddr=0x80000000 rows=128 cols=64 srcStride=128 dstStride=128
+DMA_LOAD        desc=0x40000140 sram=0x10004000 ddr=0x80004000 rows=128 cols=64 srcStride=128 dstStride=128
+DMA_LOAD        desc=0x40000400 sram=0x10008000 ddr=0x80008000 rows=128 cols=64 srcStride=128 dstStride=128
 SYNC
 MATMUL          desc=0x40000180 dst=0x10014000 lhs=0x10000000 rhs=0x10004000 M=128 N=128 K=64 acc=0 ta=0 tb=1
 SYNC
-DMA_LOAD        desc=0x400001c0 sram=0x1000c000 ddr=0x40040000 rows=128 cols=128 srcStride=256 dstStride=256
+DMA_LOAD        desc=0x400001c0 sram=0x1000c000 ddr=0x8000c000 rows=128 cols=128 srcStride=256 dstStride=256
 SYNC
 ELEMENTWISE_ADD desc=0x40000200 dst=0x1001c000 lhs=0x10014000 rhs=0x1000c000 rows=128 cols=128 blk=128 stride=128
 SYNC
@@ -22,5 +22,5 @@ ELEMENTWISE_DIV desc=0x40000340 dst=0x10036000 lhs=0x1002d000 rhs=0x10035000 row
 SYNC
 MATMUL          desc=0x40000380 dst=0x1003e000 lhs=0x10036000 rhs=0x10008000 M=128 N=64 K=128 acc=0 ta=0 tb=0
 SYNC
-DMA_STORE       desc=0x400003c0 sram=0x1003e000 ddr=0x40050000 rows=128 cols=64 srcStride=128 dstStride=128
+DMA_STORE       desc=0x400003c0 sram=0x1003e000 ddr=0x80014000 rows=128 cols=64 srcStride=128 dstStride=128
 SYNC

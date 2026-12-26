@@ -7,7 +7,6 @@
 import argparse
 import collections
 import os
-import subprocess
 import sys
 
 import numpy as np
@@ -16,8 +15,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import layer_attn_check as la  # noqa: E402
 import layer_check as lc  # noqa: E402
 import layer_mlp_check as lm  # noqa: E402
-
-CMD_AREA = 0x100000  # 1MB 命令区，避免融合单层描述符覆盖 input[0]
 
 HEADS = la.HEADS
 KV_HEADS = la.KV_HEADS
@@ -60,46 +57,8 @@ SHAPES_DECODE = [
 ]
 
 
-def arg_addrs(shapes, cmd_area=CMD_AREA):
-    a = la.DDR_ADDR + cmd_area
-    out = []
-    for s in shapes:
-        n = 1
-        for d in s:
-            n *= int(d)
-        out.append(a)
-        size = n * 2
-        a += max(la.SLOT, (size + la.SLOT - 1) // la.SLOT * la.SLOT)
-    return out
-
-
-def run_fused(mlir, easm, raw_inputs, extra_dumps, y_path, y_size, cmd_area=CMD_AREA):
-    cmd = [
-        la.EOPT, mlir,
-        "--one-shot-bufferize=bufferize-function-boundaries",
-        "--convert-linalg-to-eclipse",
-        "--eclipse-elide-copies",
-        "--canonicalize",
-        f"--eclipse-allocate=layout=bump cmd-area={cmd_area}",
-        f"--eclipse-to-easm=output-easm={easm}",
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError("compile failed:\n" + r.stderr)
-    last = la.parse_stores(easm)[-1]
-    dumps = list(extra_dumps) + [(last[0], y_size, y_path)]
-    cmd = [la.ERUN, easm, os.path.join(WORK, "out.raw"), "--cmd-area", hex(cmd_area)] + raw_inputs
-    for addr, size, path in dumps:
-        cmd += ["--dump", f"0x{addr:x}:{size}:{path}"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError("run failed:\n" + r.stderr)
-    cycle = None
-    for line in r.stdout.splitlines():
-        if line.startswith("total cycle ="):
-            cycle = int(line.split("=")[1])
-    hz = subprocess.run([sys.executable, la.HAZARD, easm], capture_output=True, text=True)
-    return cycle, hz.returncode == 0
+def run_fused(mlir, easm, raw_inputs, extra_dumps, y_path, y_size):
+    return la.run_kernel(mlir, easm, raw_inputs, extra_dumps, y_path, y_size)
 
 
 def dma_stats(easm_path):
@@ -162,7 +121,7 @@ def main():
             v.astype(np.float16).tofile(p)
             paths.append(p)
 
-        addrs = arg_addrs(shapes)
+        addrs = la.arg_addrs(shapes)
         ck_path = os.path.join(WORK, f"{step}_cacheK.raw")
         cv_path = os.path.join(WORK, f"{step}_cacheV.raw")
         y_path = os.path.join(WORK, f"{step}_Y.raw")

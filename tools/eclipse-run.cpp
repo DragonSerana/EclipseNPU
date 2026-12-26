@@ -98,25 +98,40 @@ bool parseDumpSpec(const std::string &s, DumpSpec &spec) {
   return !spec.path.empty();
 }
 
+struct LoadSpec {
+  uint32_t ddr;
+  std::string path;
+};
+
+bool parseLoadSpec(const std::string &s, LoadSpec &spec) {
+  size_t c1 = s.find(':');
+  if (c1 == std::string::npos)
+    return false;
+  spec.ddr = static_cast<uint32_t>(
+      std::strtoul(s.substr(0, c1).c_str(), nullptr, 0));
+  spec.path = s.substr(c1 + 1);
+  return !spec.path.empty();
+}
+
 int main(int argc, char **argv) {
-  if (argc < 4) {
-    std::fprintf(stderr, "usage: eclipse-run <input.easm> <out.raw> "
-                         "[in.raw ...] [--dump <ddr>:<bytes>:<path> ...]\n");
+  if (argc < 3) {
+    std::fprintf(stderr,
+                 "usage: eclipse-run <input.easm> <out.raw> [in.raw ...] "
+                 "[--load <ddr>:<path> ...] [--dump <ddr>:<bytes>:<path> ...]\n");
     return 2;
   }
   const char *easmPath = argv[1];
   const char *outPath = argv[2];
 
   std::vector<std::string> inputs;
+  std::vector<LoadSpec> loads;
   std::vector<DumpSpec> dumps;
-  uint32_t cmdArea = 0x10000;
   for (int i = 3; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--cmd-area") == 0) {
-      if (i + 1 >= argc) {
-        std::fprintf(stderr, "eclipse-run: --cmd-area needs a byte size\n");
+    if (std::strcmp(argv[i], "--load") == 0) {
+      if (i + 1 >= argc || !parseLoadSpec(argv[++i], loads.emplace_back())) {
+        std::fprintf(stderr, "eclipse-run: bad --load, want <ddr>:<path>\n");
         return 2;
       }
-      cmdArea = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       continue;
     }
     if (std::strcmp(argv[i], "--dump") == 0) {
@@ -133,9 +148,25 @@ int main(int argc, char **argv) {
   std::vector<Insn> insns = parseEasm(easmPath);
   Simulator sim;
 
-  const uint32_t inputBase = DDR_ADDR + cmdArea;
-  uint32_t inputAddr = inputBase;
-  constexpr uint32_t inputSlot = 0x10000;
+  for (const LoadSpec &spec : loads) {
+    FILE *fp = std::fopen(spec.path.c_str(), "rb");
+    if (!fp) {
+      std::fprintf(stderr, "eclipse-run: cannot open '%s'\n",
+                   spec.path.c_str());
+      return 2;
+    }
+    std::fseek(fp, 0, SEEK_END);
+    long size = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    std::vector<uint8_t> buf(size);
+    if (size > 0)
+      std::fread(buf.data(), 1, size, fp);
+    std::fclose(fp);
+    sim.writeDDR(spec.ddr, buf.data(), buf.size());
+  }
+
+  // 与 EclipseAllocate 一致：顺序输入从 DDR_ACT_BASE 起按 4KB 对齐放置。
+  uint32_t inputAddr = DDR_ACT_BASE;
   for (size_t i = 0; i < inputs.size(); ++i) {
     FILE *fp = std::fopen(inputs[i].c_str(), "rb");
     if (!fp) {
@@ -150,10 +181,7 @@ int main(int argc, char **argv) {
     std::fread(buf.data(), 1, size, fp);
     std::fclose(fp);
     sim.writeDDR(inputAddr, buf.data(), buf.size());
-    // 与 EclipseAllocate 的 ddrStepFor 同一规则：按大小向上取整到 64KB
-    uint32_t bytes = static_cast<uint32_t>(buf.size());
-    uint32_t rounded = (bytes + inputSlot - 1) / inputSlot * inputSlot;
-    inputAddr += std::max(rounded, inputSlot);
+    inputAddr += alignUpDDR(static_cast<uint64_t>(buf.size()));
   }
 
   uint32_t outDdr = 0;
@@ -166,11 +194,11 @@ int main(int argc, char **argv) {
       continue;
     }
     const uint32_t descAddr = hexVal(f.at("desc"));
-    if (descAddr + 64 > inputBase) {
+    if (descAddr < DDR_CMD_BASE ||
+        descAddr + 64 > DDR_CMD_BASE + DDR_CMD_SIZE) {
       std::fprintf(stderr,
-                   "eclipse-run: descriptor 0x%x overlaps input area starting "
-                   "at 0x%x (pass a larger --cmd-area)\n",
-                   descAddr, inputBase);
+                   "eclipse-run: descriptor 0x%x out of cmd area [0x%x, 0x%x)\n",
+                   descAddr, DDR_CMD_BASE, DDR_CMD_BASE + DDR_CMD_SIZE);
       return 2;
     }
 

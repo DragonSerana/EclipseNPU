@@ -34,7 +34,8 @@ RMS_SCALE = 1.0 / 16.0
 THETA = 1e6
 SCALE = 1.0 / math.sqrt(HEAD_DIM)
 DDR_ADDR = 0x40000000
-SLOT = 0x10000
+DDR_ACT_BASE = 0x80000000
+DDR_ALIGN = 0x1000
 
 TOL_COS = 0.999
 TOL_ERR = 1e-2
@@ -215,8 +216,8 @@ def run_kernel(mlir, easm, raw_inputs, extra_dumps, y_path, y_size):
 
 
 def arg_addrs(shapes):
-    """镜像 EclipseAllocate 的 DDR 布局（按大小向上取整到 64KB）。"""
-    a = DDR_ADDR + SLOT
+    """镜像 EclipseAllocate 的 DDR 静态布局（DDR_ACT_BASE 起按 4KB 对齐）。"""
+    a = DDR_ACT_BASE
     out = []
     for s in shapes:
         n = 1
@@ -224,7 +225,7 @@ def arg_addrs(shapes):
             n *= int(d)
         out.append(a)
         size = n * 2
-        a += max(SLOT, (size + SLOT - 1) // SLOT * SLOT)
+        a += max(DDR_ALIGN, (size + DDR_ALIGN - 1) // DDR_ALIGN * DDR_ALIGN)
     return out
 
 

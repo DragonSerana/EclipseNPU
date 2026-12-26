@@ -58,6 +58,6 @@ func.func @cache_slice(%src: memref<2x1x8xf16>, %cache: memref<2x4x8xf16>) {
 // o_proj：跨 batch 累加 → 第一条 acc=0、第二条 acc=1 且 dst 相同
 // EASM: MATMUL {{.*}}dst=[[D:0x[0-9a-f]+]] {{.*}}M=4 N=8 K=16 acc=0
 // EASM: MATMUL {{.*}}dst=[[D]] {{.*}}M=4 N=8 K=16 acc=1
-// cache 切片：写进第 3 行（0x40060030 = base + 3*8*2），第二个 batch +0x40
-// EASM: DMA_STORE {{.*}}ddr=0x40060030 rows=1 cols=8
-// EASM: DMA_STORE {{.*}}ddr=0x40060070 rows=1 cols=8
+// cache 切片：写进第 3 行（0x80005030 = base + 3*8*2），第二个 batch +0x40
+// EASM: DMA_STORE {{.*}}ddr=0x80005030 rows=1 cols=8
+// EASM: DMA_STORE {{.*}}ddr=0x80005070 rows=1 cols=8

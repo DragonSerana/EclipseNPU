@@ -17,7 +17,7 @@ HAZARD = os.path.join(ROOT, "tools", "hazard_check.py")
 GOLDEN = os.path.join(ROOT, "tests", "golden", "attention.easm")
 DATA = os.path.join(ROOT, "build", "tests-data", "golden-attention")
 
-OUT_DDR = 0x40050000
+OUT_DDR = 0x80014000
 
 
 def main():

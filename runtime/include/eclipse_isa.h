@@ -13,9 +13,28 @@ constexpr uint32_t DDR_ADDR = 0x40000000;
 constexpr uint32_t SRAM_SIZE = 0x80000;
 constexpr uint32_t DDR_SIZE = 0x80000000; // v0.2: 1GB -> 2GB
 
+// 正式 DDR 静态分区（2 GiB: 0x40000000 .. 0xC0000000）
+constexpr uint32_t DDR_CMD_BASE = DDR_ADDR;                        // 0x40000000
+constexpr uint32_t DDR_CMD_SIZE = 0x01000000;                      // 16 MiB
+constexpr uint32_t DDR_WEIGHT_BASE = DDR_CMD_BASE + DDR_CMD_SIZE;  // 0x41000000
+constexpr uint32_t DDR_WEIGHT_SIZE = 0x3C000000;                   // 960 MiB
+constexpr uint32_t DDR_KV_BASE = DDR_WEIGHT_BASE + DDR_WEIGHT_SIZE;// 0x7D000000
+constexpr uint32_t DDR_KV_SIZE = 0x03000000;                       // 48 MiB
+constexpr uint32_t DDR_ACT_BASE = DDR_KV_BASE + DDR_KV_SIZE;       // 0x80000000
+constexpr uint32_t DDR_ACT_SIZE = DDR_SIZE - (DDR_ACT_BASE - DDR_ADDR); // 1 GiB
+constexpr uint32_t DDR_ALIGN_BYTES = 0x1000;                       // 4 KiB 对齐
+
+inline uint32_t alignUpDDR(uint64_t bytes) {
+  uint64_t aligned = (bytes + DDR_ALIGN_BYTES - 1) / DDR_ALIGN_BYTES * DDR_ALIGN_BYTES;
+  return static_cast<uint32_t>(aligned < DDR_ALIGN_BYTES ? DDR_ALIGN_BYTES : aligned);
+}
+
 static_assert(static_cast<uint64_t>(DDR_ADDR) + DDR_SIZE <= 0xFFFFFFFFull,
               "The DDR range upper bound overflows uint32, so the "
               "out-of-bounds check will wrap around.");
+static_assert(static_cast<uint64_t>(DDR_ACT_BASE) + DDR_ACT_SIZE ==
+                  static_cast<uint64_t>(DDR_ADDR) + DDR_SIZE,
+              "DDR static partitions must cover the full DDR range.");
 
 constexpr size_t DTYPE_SIZE = 2;
 

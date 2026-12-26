@@ -17,8 +17,8 @@ HAZARD = os.path.join(ROOT, "tools", "hazard_check.py")
 GOLDEN = os.path.join(ROOT, "tests", "golden", "argmax.easm")
 DATA = os.path.join(ROOT, "build", "tests-data", "golden-argmax")
 
-VAL_DDR = 0x40020000
-IDX_DDR = 0x40030000
+VAL_DDR = 0x80020000
+IDX_DDR = 0x80021000
 
 
 def main():
