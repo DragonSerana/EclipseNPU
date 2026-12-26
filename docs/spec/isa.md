@@ -35,14 +35,14 @@
     内存控制器按照16Byte突发，突发必须是16的倍数，如果地址不是16的倍数，需要突发两次，如果没有地址对齐，比如地址落在了0x0e的位置，如果后面一个数据有16byte，之前一次突发就能拿到，现在要两次
     计算指令（MATMUL/ELEMENTWISE/ACT/REDUCE）的操作数在 SRAM 中必须 packed（行连续）存储；只有 DMA 支持 stride。
     DDR中，input tensor是啥样就啥样，SRAM中必须是packed。
-    但 packed 不是免费的（硬件微架构详见 docs/spec/hardware-architecture.md）：packed = 行主序 = 行距 K，
+    但 packed 不是免费的（硬件细节见 docs/spec/hardware.md）：packed = 行主序 = 行距 K，
         而 bank 数是 2 的幂、K 通常也是 2 的幂 → K % bank数 == 0。此时阵列按列读
         （k 固定、i 变化，地址相差 K）会全部落在同一个 bank：K=1024/bank=32 时是 16 路冲突，慢 16 倍。
     所以布局是【编译器】的责任，不是硬件的自由：编译器要么给行距 padding（K → K+1，奇数，
-        与 2 的幂永远互质），要么通过 MTE 搬入 L0A/L0B 时做 16×16 块转置/swizzle。硬件只看地址，
+        与 2 的幂永远互质），要么通过 MTE 搬入 L0A/L0B 时做 16×16 块转置。硬件只看地址，
         分不出哪个下标是行哪个是列，所以编译器掌握语义这件事是做对布局的前提。
     另：v0.2 扁平 UB 模式下 lhs/rhs 共享同一组 Bank 会互撞；v0.3 硬件新增专用 L0A/L0B/L0C 分区
-        从物理上隔离 Cube 访存（详见 docs/spec/hardware-architecture.md §2）。
+        从物理上隔离 Cube 访存（详见 docs/spec/hardware.md §2）。
 
 ## 执行模型
     指令 = (opcode: u32, descPtr: u32)，定长 8 字节；descPtr 指向命令队列区中的参数结构体（descriptor）。
@@ -305,7 +305,7 @@
 
 ## cycle模型
     当前 cycle 模型只包含 DMA 突发、MAC 吞吐、SIMD 吞吐；bank 冲突、多端口并行、惩罚周期等微架构细节留到后续性能模型
-        （物理硬件的 Bank 冲突、端口预算、DDR 延迟、四队列并发与 VU 真实宽度见 docs/spec/hardware-architecture.md，
+        （物理硬件的 Bank 冲突、端口预算、DDR 延迟、四队列并发与 VU 真实宽度见 docs/spec/hardware.md，
          CModel 通过 `--mode=arch` 实现，旧模型保留为 `--mode=serial` 以复现 H1 11536 基线。）
     ELEMENTWISE_* 与 REDUCE 的元素级部分走 SIMD（ALU）引擎，= ceil(rows*cols / ELEM_PER_CYCLE)；
     REDUCE 每一行是独立的归约，最后一拍的尾巴不能和下一行拼（EWISE 没有行边界，可以跨行打包）：
@@ -349,14 +349,14 @@
   ARGMAX×MAJOR 的组合语义 + verifier + 测试；换来的吞吐跟绕法 2 打平（896 vs 889），
   真正买到的是指令数 1 vs R-1 和 SRAM 流量 115KB vs 683KB。等有驱动算子再加。
 
-## v0.3 架构扩展方向（与 docs/spec/hardware-architecture.md 对齐）
+## v0.3 扩展方向（与 docs/spec/hardware.md 对齐）
 
 > v0.2 指令编码与语义保持冻结不变。以下扩展在 v0.3 增量引入，不破坏现有 `.easm` 与测试基线。
-> 状态（2026-12）：以下为扩展方向，opcode 编号与 descriptor bit 布局尚未冻结；冻结任务见 `docs/plans/pending-implementation.md` A0。
+> 状态：以下为扩展方向，opcode 编号与 descriptor 字段偏移在 `docs/plans/roadmap.md` 阶段 2 正式冻结。
 
-1. **分层片上存储地址扩展**：保留 UB (`0x1000_0000`, 512KB) 不变；新增 `L0A` (`0x1008_0000`, 64KB)、`L0B` (`0x1009_0000`, 64KB)、`L0C/ACC` (`0x100A_0000`, 64KB, fp32)，总片上 SRAM 704KB。`MATMUL` 按地址区间自动区分 UB 兼容模式与 L0A/L0B/L0C 原生 fp32 累加模式。
-2. **片上搬运与格式变换指令**：
-   - `MTE_LOAD`：UB → L0A/L0B 2D 搬运，支持 `transpose_16x16` 标志位。
-   - `FIXPIPE_STORE`：L0C(fp32) → UB(fp16) RNE 舍入写回，可选随路融合 bias/ReLU。
-3. **细粒度事件同步**：新增 8 个硬件事件标志 `event[0..7]`，引入 `SET_EVENT(engine, id)` 与 `WAIT_EVENT(engine, id)`，支持 DMA / MTE / Cube / Vector 引擎间乒乓双缓冲流水；`SYNC` 保留作全机屏障。
-4. **极简标量前端**：新增 16 个 32 位标量寄存器 `s0..s15`（`s0=0`）及 `S_MOVI / S_ADDI / S_MULI / S_ADD / S_BNE`，允许 DMA/MTE 描述符地址按 `base + s[reg]` 叠加偏移，使单份 Qwen Decode 指令流可跨 `pos` 复用。
+1. **片上专用缓存扩展**：保留 UB（`0x1000_0000`，512KB）不变；新增 `L0A`（`0x1008_0000`，64KB）、`L0B`（`0x1009_0000`，64KB）、`L0C / ACC`（`0x100A_0000`，64KB，fp32），片上总容量 704KB。`MATMUL` 按操作数地址自动区分 UB 兼容模式与 L0A/L0B/L0C 原生 fp32 累加模式。
+2. **片上搬运与写回指令（MTE / Fixpipe）**：
+   - `MTE_LOAD`：`UB → L0A/L0B` 2D 搬运，支持 `transpose_16x16` 标志位。
+   - `FIXPIPE_STORE`：`L0C(fp32) → UB(fp16)` RNE 舍入写回，可选随路融合 bias/ReLU。
+3. **事件同步**：新增 8 个硬件事件槽 `e0..e7`，引入 `SET_EVENT(engine, id)` 与 `WAIT_EVENT(engine, id)`，支持 DMA / MTE / Cube / VU 间双缓冲并发；`SYNC` 保留作全机屏障。
+4. **Scalar Frontend / Sequencer 标量寄存器**：新增 16 个 32 位标量寄存器 `s0..s15`（`s0=0`）及 `S_MOVI / S_ADDI / S_MULI / S_ADD / S_BNE`，允许 DMA / MTE 描述符地址按 `base + s[reg]` 叠加偏移，使单份 Qwen Decode 指令流可跨 `pos` 复用。

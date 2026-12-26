@@ -42,19 +42,18 @@
 
 1. 新 op 的 cmodel 实现 + computeCycles + verifier + EclipseConstants 同步；DDR 扩 2GB；
    - 超越函数（EXP/RSQRT/SILU）的 cmodel 先调 libm 占位，精度合同见第 7 节；computeCycles 用吞吐参数建模，与内部算法无关；
-2. 做掉一直搁置的 MATMUL 固定开销，但形式是 **per 输出 tile**，不是 per-instruction 常数：H3 要对比"编译器生成版和手写版的 cycle"，而现在的 `ceil(M*N/MAC_PER_CYCLE)*K` 里没有任何一项随输出 tile 数增长，小 K 块看起来就是免费的（H2 的 K=16 分块把 128×128×128 切成 8 条 MATMUL，每条 64 个 tile，per-instruction 常数只加 `8D` 拍，per-tile 项要加 `512D` 拍）。改成 `ceil(M/16)×ceil(N/16)×(K+D)`，D 先填假设值并在注释里写明是模型假设（v1.0 Cube 规格见 `docs/spec/hardware-architecture.md` §3.4，RTL 确认见 `docs/plans/pending-implementation.md` C4）；
+2. 做掉一直搁置的 MATMUL 固定开销，但形式是 **per 输出 tile**，不是 per-instruction 常数：H3 要对比"编译器生成版和手写版的 cycle"，而现在的 `ceil(M*N/MAC_PER_CYCLE)*K` 里没有任何一项随输出 tile 数增长，小 K 块看起来就是免费的（H2 的 K=16 分块把 128×128×128 切成 8 条 MATMUL，每条 64 个 tile，per-instruction 常数只加 `8D` 拍，per-tile 项要加 `512D` 拍）。改为 `ceil(M/16)×ceil(N/16)×(K+D)`，D 先填假设值并在注释里写明是模型假设（TU / Cube 规格见 `docs/spec/hardware.md` §3.4，RTL 实现见 `docs/plans/roadmap.md` 阶段 3）；
 3. hazard_check.py 认识新 opcode（现在只认六条指令，新 op 一进来就查不了）；
 4. 每个新 op：lit 正反例 + 单 op 手写指令流 + 和 torch 对拍。
 
 做完的标志：所有新 op 单测全绿。
 
-### H3.R（2026-09 插入，2026-12 被 v1.0 架构计划取代）
+### H3.R（早期 RTL 学习支线，已并入正式 RTL 路线）
 
-原 R1–R6 学习支线已不再推进，改由 v1.0 全功能实现路线承接：
+原 R1–R6 学习支线已完成流水/bank SRAM/DMA 摸底，完整 RTL 规格与计划已整理到：
 
-- 硬件微架构真相：`docs/spec/hardware-architecture.md`
-- 编码红线 + G1–G4 门禁 + Phase 0–5：`docs/plans/rtl-plan.md`
-- 可执行任务拆解（Track A–E）：`docs/plans/pending-implementation.md`
+- 硬件规格与 RTL 规范：`docs/spec/hardware.md`
+- 总体分阶段计划：`docs/plans/roadmap.md`
 
 ### H3.3 三个算子（2.5–3.5 周，H3 最重的部分）
 
@@ -104,7 +103,7 @@
 
 ## 4. 时间预估
 
-6–9 周业余时间（原 RTL 学习支线已由 v1.0 实现计划取代，不计入 H3 工时；原"插入 2–4 周"作废）。比 roadmap 估的 4–8 周略长，多出来的主要在三维 tiling——从"只切一个循环"到"真正的 GEMM 调度"是个台阶，但这也是 H3 里最值钱的部分。
+6–9 周业余时间（RTL 路线已单列至 `docs/plans/roadmap.md` 阶段 3，不计入 H3 工时）。比 roadmap 估的 4–8 周略长，多出来的主要在三维 tiling——从"只切一个循环"到"真正的 GEMM 调度"是个台阶，但这也是 H3 里最值钱的部分。
 
 ## 5. 记到 H3.5 门口的事
 

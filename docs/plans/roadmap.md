@@ -1,158 +1,85 @@
-# EclipseNPU Roadmap v0.16
+# EclipseNPU 项目路线图
 
-> 目标：从零完成一颗 NPU（ISA → 工具链 → 算子 → simulator/cmodel），在自研模拟器上跑通 Qwen2.5-0.5B，并在真硬件（AMD RDNA4，9070 XT）上验证同一套编译/tiling 方法论。
-> 方向取舍：主攻编译器 + 算子。通信不设为主线目标；多卡是 LLM 里程碑之后的远期可选项。
-> 验收原则：每一步的数值验证一律与 PyTorch 参考对拍。里程碑只有同时满足验收标准和产出物才算 done。
-> v0.3 变更：GPU 辅线并入主线节奏（不再后置）；LLM 里程碑保留但 done 标准写死；CNN 降为可选项；多卡降为远期可选项。
-> v0.4 变更：H3 与 H4 之间插入 H3.5（单 decoder layer 端到端）——直接上全模型风险太大，先用一层把集成问题全部暴露一遍；CNN 维持可选项，不进主线。
-> v0.5 变更：H3 的 v0.2 op 清单按算子审计大幅瘦身（逐条推导见 docs/plans/h3-plan.md）；超越函数"合同定精度、算法实验冻结"策略入册；新增模拟器演进线（v0.3 事件驱动调度 → H5 按需时钟驱动）。
-> v0.6 变更：新增 RTL 支线（docs/plans/rtl-plan.md）——定位是学习 + cycle 模型校准，非流片；cmodel 角色从"硬件本身"反转为"合同/golden"，RTL 为实现；插入 H3.2 之后、H3.3 之前做 R1–R3。
-> v0.7 变更：RTL 支线重排（rtl-plan 2026-09 调整）——单元顺序改为"先存储系统、后算术阵列"（R1 流水与反压 → R2 bank 化 SRAM 与仲裁 → R3 DMA 引擎与取指 → R4 MAC 阵列与顶层 → R5 其余执行单元按需 → R6 bit-exact 加法器可选）；定位改为与 H3.3 并行的固定预算支线，不设 gate；每层固定产出歧义清单。
-> v0.8 变更：R2 完成，回填了两条影响主线形状的结论（旧 `rtl-plan` 与 `rtl-r2` 笔记均已移除，Git 历史可查；结论已并入 `docs/spec/hardware-architecture.md` §2）——① **布局由编译器决定**，不是硬件自动的（packed 行主序 + 2 的幂 bank 数 = 列访问 16 路冲突，慢 16 倍；padding/swizzle 是编译器的事）；② **存储不是"一块 512KB"，是"几块专用 buffer"**，lhs 和 rhs 在同一 bank 空间会互撞。→ isa.md 内存模型与 cycle 模型已同步，ops-audit §4.2 已补上端口/布局那一半的账。
-> v0.9 变更（2026-12）：**R3.1 完成，RTL 支线预算清零、整条挂起，回主线 H3.3。** 三条结论（突发数与公式误差 0、跨行无气泡、`DMA_FIXED_OVERHEAD` 实测 7 拍 vs 模型 16 拍）已入旧 `rtl-r3` 笔记与旧 `rtl-plan` §4（均已被 v0.16 取代，Git 历史可查）。挂起理由不是难度，是**下一个能兑现的结论（R3.2 取指拍数）在 cmodel 里没有位置**，重启触发条件见旧 `rtl-plan` §4 R3（文件已重写）。**主线此刻的位置：H3.3 三算子还差 argmax（无 lowering / 无 e2e）与 attention（无）。**
+## 1. 项目定位与目标
 
-> v0.10 变更（2026-12）：**H3.3 argmax 完成**——linalg 的双输出 generic（`linalg.index` + `cmpf`/`select`）被认成 `REDUCE kind=argmax`，索引走独立的 i32 SRAM 缓冲并在指令后随 DMA_STORE 写回（`cols=2*count`），手写 golden（`tests/golden/argmax.easm`）与编译器版两版都对拍 numpy，值逐位一致、索引零错。主线当前位置：H3.3 三个算子全部打通（attention 单头 + causal mask 完成，两版对拍过；编译器版 85.6% 于手写 golden，未到 90% 判据，差值拆解见 accuracy.md）。H3.3 收尾的多头/GQA 也已完成（2026-12：3D 链 + `kv_head = q_head floordiv g` 广播 + 2 头/1 KV 头 e2e，cos 0.999997；SRAM 分配器从纯 bump 改成带生命周期保护的 free-list）。**同时核对清了一笔旧账**：matmul 的"三维 tiling"实际只做了 K 一维，N/M 分块、lhs 跨 N-tile 驻留、linalg 侧转置、DDR 静态布局、K 不整除 16 的诊断五条记进 `h3-plan §5`，是 H3.5 的前置。
+这是一个面向 **AI 编译器 / 算子开发** 求职的个人全栈 NPU 项目：从零设计指令集（ISA）、MLIR 编译器、C++ 周期模拟器和 SystemVerilog RTL，最终跑通 **Qwen2.5-0.5B**（prefill + decode）并与 PyTorch 对拍。
 
-> v0.11 变更（2026-12）：**H3.4 收尾完成**——① 新增 `tools/cycle_report.py` + `docs/notes/cycle-report-h3.md`，把 31 个 e2e case 拆成 MAC/DMA/向量三个引擎的时间账（结论：除 matmul 外全是内存受限；attention 单头的并行上限 2.04×、多头 1.68×，ewise/act 只有 1.04–1.25×）；② `ops-audit §8` 逐条给 ISA v0.2 一个"落了没有/证据在哪"的定稿表，并点出唯一"用上了但还不够"的 **SILU 编译器识别**；③ CI 定稿（Docker 镜像 tag = pin commit，`scripts/run-tests.sh` 跑三关），`ci-pin.md` 的"待定"全部补实；④ 新增 `docs/notes/design/h3.5-handoff.md`（能复用的资产、四件硬前置、七条集成风险）。**H3 到此收口**，下一步是 matmul 的两笔硬账（N 分块 + DDR 静态布局）再进 H3.5。
+- **为什么同时做完整 RTL**：写好算子和编译器必须吃透底层硬件（bank 冲突、端口仲裁、流水延迟、双缓冲、尾块利用率）。RTL 代码由 AI 按模块规格起草、我逐模块读懂并验收，把真实硬件约束直接用到编译器优化里。
+- **验收原则**：所有数值结果一律和 PyTorch / fp64 参考对拍（容差见 `docs/spec/accuracy.md`），不为了过测试放宽容差。
+- **配套规格**：指令集见 `docs/spec/isa.md`，硬件结构与 RTL 规范见 `docs/spec/hardware.md`，算子审计见 `docs/plans/ops-audit.md`。
 
-> v0.12 变更（2026-12）：**H3.3 留下的两笔 matmul 硬账清掉**——① DDR 布局改成按实际大小前进（>64KB 的 tensor 不再互相覆盖），多头 attention e2e 升到真 Qwen 的 **14 头 / 2 KV 头**；② matmul 的 N 分块 + tile 尺寸按 SRAM 预算推（`planMatmulTiles`），`up_proj` 全形状 4 个 N tile、`down_proj` 全形状 e2e 通过（H3.3 的 matmul 验收终于交掉）。attention 编译器版因此从 85.6% 升到 **87.3%** 于手写 golden。下一步：`ACT=SILU` 的编译器识别（SwiGLU 必需）→ H3.5。
+---
 
-> v0.13 变更（2026-12）：**`ACT kind = SILU` 的编译器识别补上**——`x/(1+exp(-x))` 和 `x*(1/(1+exp(-x)))` 两种 linalg generic 写法都认成 `eclipse.act{kind=silu}`（为此把 `math` 方言加进合法集）；e2e `act_silu_{16,128}` 对 fp64 参考 **0 ulp**。SwiGLU 现在能直接编译（`ACT{SILU}` + `EWISE_MUL`）。**ISA v0.2 的 op 清单至此全部兑现**，H3.5 的前置只剩 H3.5 自己。
+## 2. 当前进度
 
-> v0.14 变更（2026-12）：**H3.5 单层 attention 块打通**——RMSNorm → QKV 投影 → RoPE → GQA attention（causal）→ 输出投影 → 残差，prefill 8 token（pad 到 16）+ decode 2 步（KV cache 行写回），对拍 fp16 逐算子参考与 fp32 真值都在 `cos ≥ 0.999 / err < 1e-2` 内（实测 ~1e-3），KV 行逐位一致、旧行不被改，四关（`check-eclipse` 29/29 / `check-golden` / `check-accuracy` / 新增的 `check-layer-attn`）全绿。新增的编译器能力：**lhs 广播的 batched matmul**（head-major 投影）、**跨 batch 求和的 matmul**（o_proj `Σ_h O_h·Wo_h`）、**DDR 视图链支持任意 cast/msubview 嵌套**（写进 KV cache 切片的 `subview`、decode 从 `x_norm` 第 0 行切 K/V）。剩余：SwiGLU MLP 块 + 整层拼装 + 权重转换工具 + 层内 cycle 拆解。
+| 里程碑 | 状态 | 已落地内容 |
+| --- | --- | --- |
+| **H1：ISA v0.1 + 模拟器** | 完成 | 6 条基础指令 + C++ 模拟器 + 串行周期模型；手写 128×128 matmul 对拍 PyTorch 通过（历史基线 `total = 11536`） |
+| **H2：MLIR 编译主链路** | 完成 | `Eclipse` 方言 + `bufferize → convert → elide-copies → canonicalize → allocate → to-easm` 管线；接入 lit、e2e 对拍、hazard 检查和 CI |
+| **H3：ISA v0.2 + 核心算子** | 完成 | 完成 Qwen2.5-0.5B 算子审计，冻结 v0.2（加 `SUB/MUL/DIV`、广播、`EXP/RSQRT/SILU`、`REDUCE/ARGMAX`、`transA/transB`、2GB DDR）；matmul（K/N 分块）、argmax、单头与多头 GQA attention 全部打通。同期完成早期小 RTL 实验（`rtl/pip`、`rtl/bank`、`rtl/dma`），摸清了 bank 冲突与 DMA 突发规律 |
+| **H3.5：Qwen 单层端到端** | 进行中 | 单层 Attention 块（RMSNorm + QKV + RoPE + GQA causal attention + o_proj + 残差，prefill + decode 2 步 KV cache 写回）和 SwiGLU MLP 块均已对拍通过；整层目前以两 kernel 顺序拼装跑通，待单 kernel 融合和权重转换收尾 |
 
-> v0.15 变更（2026-12）：**H3.5 单层 MLP 块 + 整层两 kernel 跑通**——SwiGLU MLP（RMSNorm → gate/up 投影 → `ACT{SILU}` → 逐元素乘 → down 投影 → 残差，hidden 896 / intermediate 4864）对拍通过（prefill cos 0.999993 / err 1.51e-3，decode 0.999999 / 1.01e-3，cycle 1658907）；attention 块 + MLP 块用两个 kernel 顺序拼成整层，prefill + decode 2 步整层输出 cos ≥ 0.999998 / err ≤ 1.48e-3，KV 行逐位一致。顺带修了两个 SRAM 分配器的坑：**elide-copies 后 dealloc 要挪到最后一次使用之后**（否则大 tile 永远不回收）、**空闲区间要合并**（碎片会让大 tile 分配失败）。剩余：单 kernel 融合、权重转换工具、分算子 cycle 拆解、DDR 静态布局规划器。
+### 不可破坏的回归基线（每次改动前先跑）
 
-> v0.16 变更（2026-12）：**RTL 路线升级为 v1.0 全实现**——RTL 不再挂起，新增 `docs/spec/hardware-architecture.md`（v1.0 微架构唯一真相：UB+L0A/L0B/L0C、DMA/MTE/Fixpipe、16×16 Cube、VU 真实宽度、Event Flag、9 组 perf 计数器）与 `docs/plans/pending-implementation.md`（Track A–E 实现清单），`docs/plans/rtl-plan.md` 重写为编码红线 + G1–G4 门禁 + Phase 0–5。CModel 新增 `--mode=arch`（保留 `--mode=serial` 复现 11536）。旧 R1–R3.1 学习支线的设计笔记 `rtl-r1/r2/r3.md` 从工作树移除（Git 历史可查），可复用结论已并入新微架构规格。下一步：先冻结 v0.3 ISA 编码（`pending-implementation.md` A0）。
+```bash
+ninja -C build check-eclipse     # 30/30 lit PASS
+ninja -C build check-golden      # H1 串行 total = 11536 不变 + argmax/attention golden
+ninja -C build check-accuracy    # 34 个 e2e ALL PASS
+ninja -C build check-layer       # Qwen 单层 prefill + decode PASS
+```
 
-## 指导原则
+---
 
-核心技能锚点：MLIR lowering 栈（linalg / transform / memref / scf）、tiling 与调度、roofline 分析、ISA 协同设计、HIP/CK 算子调优。
+## 3. 后续计划（分 4 个阶段）
 
-任何一块工作，必须落在以下三处之一：
+### 阶段 1：跑通完整 Qwen2.5-0.5B（优先拿到端到端成果）
 
-1. 一层 IR 变换 + lit 测试
-2. 一个可测量的数字——性能计数器或 roofline 位置（simulator 或真卡，占峰值的百分比）
-3. 一份合同更新——ISA spec（docs/spec/isa.md）或算子审计（docs/plans/ops-audit.md）
+先把现有 v0.2 编译链和模拟器收口，跑出真正的 24 层 Qwen2.5-0.5B 推理结果：
 
-落不进任何一处的，砍掉。
+1. **单层单 kernel 融合**：把 Attention 块和 MLP 块合成一个 `.easm`，做好层内 SRAM 复用，消除 `Pn` 等中间结果不必要的 DDR 往返。
+2. **正式权重转换工具（`tools/convert_weights.py`）**：直接读取 HuggingFace `safetensors`，产出项目用的 fp16 权重（含 `W_swap`、`gamma_s`、Q scale 折叠、RoPE cos/sin 表）。
+3. **正式 DDR 静态布局**：替代当前的 64KB 顺序步长，由编译器和 `eclipse-run` 共享布局表，统一分配权重、激活、embedding 和 KV cache。
+4. **24 层整模型对拍**：补齐 embedding + 24 层 + `lm_head` + `argmax`，跑通 prefill 128 + decode 16，logits/输出与 PyTorch fp16 对拍达标（`cos >= 0.999`，`err < 1e-2`），输出第一份全模型分算子周期报告。
 
-手写 kernel 是 golden 参考（规格书），不是交付物；交付物是能生成等价实现的编译器。GPU 线上的手写 HIP kernel 对未来的 MLIR 后端起同样的作用。
+### 阶段 2：ISA v0.3 定稿 + 架构级模拟器（`--mode=arch`）
 
-节奏：无外部 deadline，用里程碑和产出物代替时间表。主线 : GPU 辅线 ≈ 80 : 20，辅线的 20% 是每周固定时间，不允许被主线占用。
+把 `docs/spec/hardware.md` 里的真实微架构约束（并发、bank 冲突、专用缓存、DDR 延迟、标量寄存器）先落到 C++ 模拟器，并搭好 RTL 测试框架：
 
-## H1 — ISA v0.1 完整可对拍
+1. **冻结 ISA v0.3 编码（写入 `docs/spec/isa.md`）**：敲定新增 opcode 编号、描述符结构体和字段偏移——包括 `L0A / L0B / L0C` 地址空间、`MTE_LOAD`（带 16×16 转置）、`FIXPIPE_STORE`（fp32→fp16 写回）、`SET_EVENT / WAIT_EVENT`、标量指令 `S_MOVI / S_ADDI / S_MULI / S_ADD / S_BNE`。
+2. **共享参数与验证框架**：
+   - 更新 `runtime/include/eclipse_isa.h`（补 `static_assert(sizeof/offsetof)`）与 `rtl/common/eclipse_pkg.sv`，两边字段偏移逐项锁死；
+   - 把 `.easm` 解析与 DDR 加载从 `tools/eclipse-run.cpp` 抽到 `runtime/` 供模拟器和 RTL 测试台共用；
+   - 写稀疏按页分配的 DDR C++ 行为模型（`rtl/tb/common/ddr_model.*`，含延迟/在飞数/随机反压/翻页惩罚开关）、Verilator 对拍驱动、Yosys 综合脚本和 CMake `check-rtl` 目标。
+3. **升级 C++ 模拟器（保留 `--mode=serial` 保住 11536，新模式用 `--mode=arch`）**：
+   - 功能层（`cmodel_exec.cpp` 不含时序）：加 `L0A / L0B / L0C`、标量寄存器 `s0..s15`、v0.3 指令执行，以及可选的 `--sfu=lut` 查表近似模式；
+   - 时序层（`simulator.cpp` 等）：四条并发队列（`DMA_Q / MTE_Q / CUBE_Q / VEC_Q`）、`SYNC` 与事件等待、`UB` 32-bank 冲突仲裁、DDR 延迟与在飞限制、真实硬件吞吐（16×16 Cube 含 6 拍排空、16 路 EWISE、256B 广播缓存、8 路 SFU、16 路归约树），`--perf` 输出全部性能计数器。
 
-- cmodel 实现全部六条指令（DMA_LOAD / DMA_STORE / MATMUL / ELEMENTWISE_ADD / ACT / SYNC）
-- MATMUL 按正确 fp16 语义实现：half → fp32 块内累加 → half 写回（禁止对原始字节做整数运算）；accumulate 两种模式都支持（0 = 覆盖，1 = 累加）
-- 跨 K-block 的 fp16 累加误差文档化（已知限制，v0.2 由 fp32 ACC 区解决）
-- simulator 实现 `computeCycles()`（MAC 吞吐 + DMA 带宽模型）；cycle 模型是一等交付物，不是附属品
-- 手写指令流跑通 128×128 matmul（K 维分块 + accumulate），与 PyTorch 对拍（fp16 相对误差 < 1e-2）
-- Done：对拍通过；cycle 计数可输出；误差模型文档齐备
-- 产出物：matmul 对拍脚本 + 第一份 cycle 报告
+### 阶段 3：完整 RTL 实现与逐模块对拍
 
-## H2 — 工具链主链路 + GPU 辅线（并行）
+按模块从底往上推进。**节奏约定**：每次只推一个子系统——先确认模拟器对应逻辑就绪 → AI 写 RTL 与单测 → 我逐行读懂代码 → 全部通过 `docs/spec/hardware.md` §5.2 的四项检查（Verilator lint / Yosys 综合 / 与模拟器功能对拍 / 随机 DDR 延迟压测 + 覆盖率 ≥ 90% + 周期误差 ≤ 5%）后再进下一块。
 
-主线：
+1. **基础单元与浮点算术（`rtl/common/`）**：`skid_buf`、`sync_fifo`、流水化 `fp16×fp16→fp32` 乘加、fp32 RNE 加法器、fp32→fp16 RNE 转换、比较器（NaN 优先、`+0 > -0`）；与 `runtime/include/dtype.h` 全边界逐 bit 一致。
+2. **片上存储与 MTE/Fixpipe（`rtl/mem/`、`rtl/dma/mte_fixpipe.sv`）**：512KB 32-bank `UB` + 固定优先级仲裁器、`L0A / L0B / L0C`、`mte_fixpipe`（64B/拍，含 16×16 转置和 fp32→fp16 写回）。验收：行距 128（16 路冲突）vs 行距 129（0 冲突）压测下，bank 冲突停顿拍数与模拟器精确一致。
+3. **Scalar Frontend / Sequencer 与 DMA（`rtl/ctrl/`、`rtl/dma/dma_engine.sv`）**：256B 取指缓存 + 解码 + 4 发射队列、标量寄存器 `s0..s15` 与偏移寻址、事件同步 `e0..e7` + `SYNC`；升级 `dma_engine` 支持 16 在飞请求并接通真实 `UB` 和 `L0A / L0B`。验收：纯 DMA + 事件 + 标量循环在随机 DDR 延迟下与模拟器逐 bit 一致。
+4. **TU / Cube（`rtl/cube/`）**：16×16 Output-Stationary 阵列、尾块屏蔽、`transA/B`、`accumulate`、`UB` 兼容与 `L0` 双模式。验收：H1 `golden.easm` 与全部 `matmul_*` e2e 全绿，周期误差 ≤ 5%。
+5. **VU（`rtl/vec/`）**：16 路 EWISE + 256B 广播缓存、8 路 SFU（64 项 ROM 查表 + 插值/牛顿迭代，覆盖 EXP/RSQRT/SILU/DIV）、16 路 fp32 归约树 + ARGMAX u32 写回。验收：全部 34 个 `check-accuracy` + argmax/attention golden 全绿，SFU 65536 点穷举 ≤ 1 ulp。
+6. **整机顶层与 Qwen 单层验收（`rtl/top/`）**：集成五个子系统与性能计数器；在 Verilator 跑通 `layer_attn`、`layer_mlp`、`layer_check`（prefill + decode），整机 Yosys 综合通过，全部性能计数器与 `--mode=arch` 误差 ≤ 5%。
 
-- 定义 6 个 Eclipse leaf op（与指令一一对应）
-- lowering 链从 linalg 起步，StableHLO 后置：linalg.matmul (on tensors) → tile/fuse → bufferize → convert-to-scf → convert-linalg-to-eclipse → emit ISA
-- 先打通一条路径（linalg.matmul → Eclipse → 指令流），正确性优先；StableHLO 留作可选练习
-- lit 测试接入主构建（打开 add_subdirectory(tests)）；仓库公开 + CI（build + lit）
-- Done：编译器产出的指令流与 H1 手写指令流语义等价（同一 matmul 通过 PyTorch 对拍）；CI 绿
-- 产出物：完整 lowering 链 + lit 测试 + 架构说明
-- 说明：H2 的 DDR 地址先用固定 ABI（arg0/1/2 写死）；静态 DDR 布局/分配器推迟到 H3.5/H4，避免现在过度设计
+### 阶段 4：面向硬件的编译器优化与全模型评估
 
-辅线（9070 XT，每周 10–20%）：
+把阶段 2–3 做出来的真实硬件能力接进 MLIR 编译器，拿出优化前后的实测对比：
 
-- 第一步只做环境验证：ROCm 对 gfx1201 的支持、`rocminfo`、最小 HIP kernel 跑通。避开已知坑：Triton gfx12 pipelining 需 `num_stages=1`；PyTorch CK SDPA 对 gfx1201 的修复较新
-- 手写 fp16 GEMM：tiling + 共享内存 + WMMA（RDNA 矩阵核；与 CDNA MFMA 不同）
-- Done：GEMM 与 PyTorch 对拍通过；相对峰值吞吐的 roofline 报告
-- 产出物：HIP kernel（未来 MLIR 后端的 golden 参考）+ 真卡 roofline 报告
+1. **分层缓存 lowering Pass**：`MATMUL` 自动分配 `L0A / L0B / L0C`，插 `MTE_LOAD`（带 16×16 转置）和 `FIXPIPE_STORE`；在 `--mode=arch` 和 RTL 上验证 `Q@K^T` 与大 K 矩阵乘的 bank 冲突归零。
+2. **双缓冲调度 Pass**：用异步 DMA + `SET_EVENT / WAIT_EVENT` 替代全局 `SYNC`，在 `--mode=arch` 和 RTL 上测出 DMA / Cube / VU 重叠的真实加速比。
+3. **Decode 标量参数化**：用 `s0..s15` 生成单份跨 `pos` 复用的 Decode 指令流，不再每步重新编译。
+4. **全模型性能复盘报告（`docs/report/`）**：用对齐后的 `--mode=arch` 跑通完整 24 层 Qwen2.5-0.5B，输出分算子时间账、瓶颈分析，以及融合、分层消冲突、双缓冲、标量复用这几项优化的实测收益。
 
-cycle 模型与 roofline（H2 与 H4 之间随进度推进）：
+---
 
-- profiling：DMA 带宽利用率、MAC 利用率
-- 双缓冲实验用 transform dialect 表达（不写死 C++ pass）
-- 量化 padding 浪费 → v0.2 硬件 padding 决策的输入
-- Done：matmul 在 simulator 上的 roofline；瓶颈定性为带宽受限或算力受限
+## 4. 可选扩展（暂不进主线）
 
-## H3 — 算子审计 → ISA v0.2 → 三算子
+以下内容先搁置，等上面 4 个阶段把编译器 + Qwen2.5-0.5B + RTL 做扎实后，有精力再选做：
 
-- 算子审计：先选模型，再定 v0.2 的 op 列表
-  - 模型：Qwen2.5-0.5B（RMSNorm + SwiGLU + GQA + RoPE；备选 TinyLlama 1.1B）
-  - 产出 docs/plans/ops-audit.md：模型算子 → ISA op → 缺口 → 决策
-  - 必须覆盖：嵌入层（token 依赖地址）、KV cache、RoPE、RMSNorm、SwiGLU、softmax
-- 冻结 ISA v0.2：按审计结论大幅瘦身（逐条推导见 docs/plans/h3-plan.md §1，进度跟踪见 §6）：
-  - EWISE_SUB/MUL/DIV（softmax 归一化、SwiGLU、RoPE）；ACT kind 扩宽 {EXP, RSQRT, SILU}——超越函数合同只定精度类（参考真值 = fp64 舍入到 fp16，normal 域 ≤2^-10 rel，subnormal/溢出行为写死），实现算法由 LUT 实验数据冻结（策略见 h3-plan §7）
-  - REDUCE{kind}（softmax 的 max/sum、RMSNorm 平方和、argmax；归约方向由 cols 决定，无 axis 字段，详见 isa.md §7）、EWISE broadcast（softmax 广播减/乘）、MATMUL 加 transA/transB（KV cache / RoPE 布局）
-  - DDR 扩到 2GB；DMA_LOAD_ASYNC + WAIT tag 只冻结编码，编译器支持留 v0.3
-  - 审计裁决延后到 v0.3：GATHER（嵌入用逐行 DMA 够用）、fp32 ACC 区 + MOVER（已由 down_proj K 分块精度实验背书：err=6.9e-4 < 1e-2）、sin/cos 硬件单元（RoPE 用宿主预计算表，不需要）、间接寻址
-  - 记录 per-input 静态编译限制：token 依赖地址（嵌入行、KV cache）在编译期烘焙进 DMA descriptor；int8 量化后置不变
-- Matmul / argmax / attention 三算子
-  - 每个算子两版：手写 golden + 编译器生成，两版互相及与 PyTorch 对拍
-  - attention：seq≤128 时 scores（32KB）整块驻留 SRAM，两遍 softmax 即可，不需要 flash 式分块；scale=0.125 在 fp16 里精确，直接折叠进 Q 权重（详见 h3-plan §1）
-  - Done：三算子对拍通过；编译器生成版性能 ≥ 手写 golden 的 90%；ISA v0.2 合同 + ops-audit 齐备
-  - 产出物：ops-audit.md + ISA v0.2 + "v0.1→v0.2 每条变更由哪个模型算子驱动"的总结
-
-## H3.5 — 单 decoder layer 端到端（H4 的探针）
-
-- 一层 transformer 全链路对拍
-  - 范围：RMSNorm → QKV projection → attention（GQA + RoPE + KV cache 写入）→ 残差 → RMSNorm → SwiGLU MLP → 残差；prefill 8 + decode 2 token
-  - 目的：在小规模上把 H4 的集成问题全部暴露一遍——权重转换（safetensors → 自家格式）、多算子调度与 SRAM 编排、softmax 数值稳定性、token 依赖地址烘焙、分算子 cycle 拆解
-  - H4 的通过判据：扩到全部层数后只剩"堆量"问题，不再出现新类型的问题
-  - 静态 DDR 布局：为权重、activation、KV cache、embedding 等多 tensor 分配 DDR 地址，不再依赖 H2 的固定三参数 ABI
-  - Done：与 PyTorch fp16 单层参考对拍通过（容差在开始时写入文档，H4 沿用）；输出分算子 cycle 拆解报告
-  - 产出物：单层对拍脚本 + 权重转换工具链 + 分算子 cycle 拆解报告
-
-## H4 — LLM 端到端
-
-- 验收标准在开始时写死：
-  - 模型 Qwen2.5-0.5B；prefill 128 + decode 16 token
-  - logits/输出与 PyTorch fp16 参考对拍，容差在里程碑开始时写入文档
-  - 全模型 cycle 报告
-- 权重转换：safetensors → 自家格式
-- 成本预核算：每 token ≈ 2×参数量 FLOP（0.5B 模型约 1 GFLOP/token）；标量仿真每 token 几十秒，prefill 128 + decode 16 一夜可出；目标是正确，不是吞吐
-- 产出物：端到端集成证据（编译器输出 → ISA → 模型权重 → 正确输出）
-
-## H5 — GPU 深潜：双后端闭环
-
-- CK/rocBLAS 调优：双缓冲、swizzle、bank conflict、WMMA 极限、async copy
-- MLIR ROCDL CodeGen 路径：H2 的 linalg 栈直接生成 HIP kernel，与 H2 手写 golden 对拍
-- Done：MLIR 生成的 GEMM 在 9070 XT 上达到手写 golden 的 90%+；双后端（simulator vs. RDNA4）roofline 对比报告
-- 产出物：双后端对比报告——核心面试叙事
-
-## 模拟器演进（v0.3 触发 → v1.0 `--mode=arch` 落地）
-
-现状是指令记账式（total = Σ computeCycles，串行）。它撑到 H4 没问题，但 v0.2 冻结的 DMA_LOAD_ASYNC 一旦实装，并发 overlap 无法用逐条累加表达，模拟器需要升级。路线分两步，现有结构只加层不重写：
-
-- **第一步（v0.3，事件驱动 + 资源时间线）**：指令发射时向资源模型申报占用区间（MAC 阵列 / DMA 通道 / bank 端口），SYNC 是汇合点，按依赖尽早发射，总时间 = 资源时间线的 makespan。per-instruction 成本公式全部复用为资源占用内核；bank 仲裁在这一层出现。**旧记账保留为 `--mode=serial`**（H1 基线 11536 永可复现），新模式为 `--mode=arch`——两者对同一指令流的差值本身就是 overlap 收益报告。具体实现见 `docs/plans/pending-implementation.md` Track B。
-- **第二步（并入 v1.0）**：per-cycle bank 仲裁与 DDR 行为模型（UB 32-bank、固定优先级、DDR 延迟 / Outstanding / Row Miss）直接作为 `--mode=arch` 的一部分，规格见 `docs/spec/hardware-architecture.md` §2–§3；不再等 H5。
-- 防大动纪律：exec() 数据通路里不许出现任何时序概念；.easm 接口不变；超越函数 LUT 化不改指令流（合同层承诺吞吐与精度，实现随便换）。EXP 查表是否驻留 SRAM（查表读参与 bank 争用）是 v0.3 的显式合同决策，见 h3-plan §8。
-
-## RTL 实现（v1.0，2026-12 起取代原 v0.6–v0.9 学习支线）
-
-- 权威规格：`docs/spec/hardware-architecture.md`（v1.0 微架构唯一真相）；编码红线与四道门禁（G1 lint / G2 yosys / G3 co-sim / G4 随机反压+覆盖率+9 组计数器误差 ≤5%）见 `docs/plans/rtl-plan.md`；Track A–E 任务拆解见 `docs/plans/pending-implementation.md`。
-- 定位：CModel（`--mode=arch`）与 SystemVerilog RTL 双端实现同一微架构；RTL 由 AI 按模块规格编写，人负责架构决策、CModel 与算子/编译器。
-- 范围：Phase 0 公共底座（ISA 头 + 共享 `.easm` 解析 + DDR 行为模型 + Co-Sim harness + Yosys 脚本 + `check-rtl`）→ Phase 1 分层存储（UB + L0A/L0B/L0C + MTE/Fixpipe）→ Phase 2 控制面与 DMA → Phase 3 Cube → Phase 4 VU/SFU/Reduce → Phase 5 Qwen2.5-0.5B 单层 RTL 闭环与 `--mode=arch` 全模型调优。
-- 现有资产：R1 `rtl/pip/`、R2 `rtl/bank/`、R3.1 `rtl/dma/` 的 RTL 与独立 TB 保留；旧学习支线设计笔记 `rtl-r1/r2/r3.md` 从工作树移除（Git 历史可查）。可复用结论：UB 32-bank 映射与固定优先级仲裁、16B burst 计费、跨行无气泡、布局由编译器负责等已并入 `hardware-architecture.md` 与 `isa.md`。
-- 状态（2026-12-23）：**Phase 0 未开工**（无 `--mode` 开关、无 `rtl/common/eclipse_pkg.sv`、无 `check-rtl`）；下一步先完成 v0.3 ISA 编码冻结（A0），再做 A1–A4。
-- 与 H3.5 / v0.3 编译器优化的关系：Track D1–D4 是 H3.5 收尾，D5–D7 是 v0.3 编译器 Pass；它们与 RTL 路线并行推进，不阻塞 Phase 0。
-
-## 可选项（主线之外）
-
-- CNN（toy CNN → resnet50）：可选项。与日常工作的边缘视觉推理相关，但与目标岗位相关性低；LLM 主线跑通后按兴趣选做。
-- 多卡（原 Phase 5）：远期可选项，H1–H4 完成后、与 H5 并行尝试——N 个 simulator 实例 + REMOTE_LOAD/REMOTE_STORE + 信箱/中断，两卡跑分片 MLP 与单卡对拍。定位是补全体系认知，不算主线交付物。注意：AMD 侧无 NCCL（对应 RCCL），真硬件通信经验需另找途径。
-
-## 与目标岗位的对照
-
-| 里程碑 | 覆盖的岗位要求 | 产出物 |
-| ------ | -------------- | ------ |
-| H1 | 细节严谨 / ISA co-design | fp16 语义修正 + 误差模型 + cycle 报告 |
-| H2 主线 | 编译器（MLIR） | lowering 链 + lit + CI |
-| H2 辅线 | 算子（HIP、roofline） | 手写 GEMM + 真卡 roofline |
-| H3 | co-design | ops-audit + ISA v0.2 |
-| H3.5 | 集成预演 | 单层对拍 + 分算子 cycle 拆解 |
-| H4 | 全栈集成 | LLM 对拍 + cycle 报告 |
-| H5 | 硬件的物理极限 | 双后端对比报告 |
-| RTL 实现（v1.0） | 从 ISA 到微架构的全栈实现能力 | CModel `--mode=arch` ↔ RTL 双轨对拍 + 9 组 perf 计数器 + Qwen2.5-0.5B 单层/整机验证 |
+- **AMD 9070 XT（RDNA4）真卡验证**：用 HIP 手写 fp16 GEMM（shared memory tiling + WMMA + 双缓冲）对拍 rocBLAS/PyTorch 并画真卡 roofline，进一步可补一条 MLIR ROCDL 后端做对比。
+- **int8 / W4 量化**：等 fp16 全模型跑完、看清内存带宽瓶颈后再做。
+- **多卡通信模拟 / CNN**：按个人兴趣选做。
