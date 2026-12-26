@@ -13,7 +13,9 @@ def EclipseAllocate : Pass<"eclipse-allocate", "::mlir::ModuleOp"> {
 
   let options = [
     Option<"layout", "layout", "std::string", /*default=*/"\"bump\"",
-           "SRAM layout: bump or golden-mirror">
+           "SRAM layout: bump or golden-mirror">,
+    Option<"cmdArea", "cmd-area", "uint32_t", /*default=*/"0x10000",
+           "Command/descriptor area size in bytes from DDR_ADDR">
   ];
 
   let dependentDialects = [

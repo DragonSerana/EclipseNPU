@@ -35,9 +35,8 @@ public:
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    // TODO.
-    // ddr地址alloc,暂时先写死，这里为了避开命令队列区，在mamtmul_golden.cpp的CMD_BASE宏
-    uint32_t curDdrAddr = ::eclipse_runtime::DDR_ADDR + 0x10000;
+    // ddr 地址从 DDR_ADDR + cmdArea 开始，避开命令描述符区（默认 64KB 兼容历史 golden）。
+    uint32_t curDdrAddr = ::eclipse_runtime::DDR_ADDR + cmdArea;
     const uint32_t ddrStride = 0x10000;
 
     OpBuilder builder_ctx(&getContext());

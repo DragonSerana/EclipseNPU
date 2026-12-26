@@ -17,7 +17,9 @@
 | vocab_size V | 151936 | |
 | rms_norm_eps | 1e-6 | |
 | rope_theta | 1e6 | |
-| tie_word_embeddings | **待核实**（见 §5） | 影响 lm_head 是否与 embedding 共享权重矩阵 |
+| tie_word_embeddings | **true（已核实）** | `model.safetensors` 无 `lm_head.weight`，复用 `model.embed_tokens.weight` |
+| QKV bias | **有（已核实）** | 每层 `q_proj.bias [896]`、`k_proj.bias [128]`、`v_proj.bias [128]`；`o_proj` / MLP 无 bias |
+| torch_dtype | **bfloat16（已核实）** | 共 290 个 tensor（2 全局 + 24×12），转换时先升 fp32 再一次性舍入到 fp16 |
 
 ### 权重体积（fp16，2B/元素）
 
@@ -217,7 +219,9 @@
 
 ## 5. 已知限制 / 待核实
 
-- **tie_word_embeddings**：未确认。影响 lm_head 是否复用 embedding 矩阵（影响 DDR 权重布局，不影响算子/ISA 映射）。需用户在模型 config 里确认。
+- **tie_word_embeddings**：**已核实为 `true`**（本地下载的 `Qwen/Qwen2.5-0.5B` `config.json` 与 `model.safetensors` 均确认无 `lm_head.weight`）。`lm_head` 复用 `model.embed_tokens.weight`，`weights.bin` 实测 **942.66 MiB**（fp16，4KB 对齐，无 `Wqs/Wks`）。
+- **QKV bias**：**已核实存在**（`q_proj.bias [896]`、`k_proj.bias [128]`、`v_proj.bias [128]`）。`layer_attn_*.mlir` 已补上三处 bias 加法，并去掉 `Wqs/Wks` 改用 `Q1/Q2` 拆两半法（`memref.subview` → strided DMA）。
+- **真实权重巨激活实测（2026-12）**：用 `tools/qwen_layer_parity.py` 扫描全部 24 层发现，第 3–21 层存在 `max|x| ≈ 1725` 的巨激活；激活本身未超 fp16（65504），但 **RMSNorm 的中间量 `sumsq = Σ x² ≈ 3.06e6` 直接溢出 fp16 → `inf`**，导致 `rsqrt(inf) = 0`。阶段 1 临时在 `layer_attn_*.mlir` 与 `layer_mlp.mlir` 中给 RMSNorm 加 `xs = X * (1/16)`（`c_eps_s = 896*eps/256`，`gamma_s` 不变）兜住溢出；实测 Layer 12 decode 从 `cos=0.974 / err=2.26e-1` 恢复到 **`cos=0.999999 / err=2.79e-4`**，Layer 3/12/17/23 全部 `err ≤ 2.9e-3`。另外抓出两个纯 fp16 精度限制（非算子 bug）：① Layer 0 小范数 `embed`（`sumsq≈0.28`）使 attention 里的 fp16 舍入在 MLP RMSNorm 被放大（vs fp32 `1.95e-2`，vs fp16 参考 `8.5e-4`）；② Layer 21 prefill 第 0 token 第 62 维发生巨激活抵消（`1718 + (-1675) ≈ 44`），`fp16` 末位 `1 ulp` 差相对抵消后结果放大到 `5.77e-2`（相对抵消前仅 `1.74e-3`）。阶段 2 引入 `VU` fp32 模式后移除 `1/16` 临时缩放。
 - **token/位置依赖地址静态烘焙**：嵌入行、KV cache 位置、RoPE cos/sin 偏移全部编译期烘焙进 DMA descriptor；间接寻址留 v0.3。
 - 16×16 阵列在 M=1（decode GEMV）浪费 15/16 lane → H3.5 决策。
 - **沿 major 维（列）归约无独立模式**：没有驱动算子。两条不改 ISA 的绕法——ones@src（伪装成 MATMUL 的 K 循环，烧 MAC 阵列）与逐行累加（烧 SIMD），周期账与精度差见 docs/spec/isa.md 文末"已知限制"。

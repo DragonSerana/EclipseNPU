@@ -109,7 +109,16 @@ int main(int argc, char **argv) {
 
   std::vector<std::string> inputs;
   std::vector<DumpSpec> dumps;
+  uint32_t cmdArea = 0x10000;
   for (int i = 3; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--cmd-area") == 0) {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "eclipse-run: --cmd-area needs a byte size\n");
+        return 2;
+      }
+      cmdArea = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      continue;
+    }
     if (std::strcmp(argv[i], "--dump") == 0) {
       if (i + 1 >= argc || !parseDumpSpec(argv[++i], dumps.emplace_back())) {
         std::fprintf(stderr,
@@ -124,9 +133,8 @@ int main(int argc, char **argv) {
   std::vector<Insn> insns = parseEasm(easmPath);
   Simulator sim;
 
-  // 把输入 tensor 写进 DDR ABI 地址 DDR_ADDR+0x10000, +0x20000, ...（现为
-  // 0x40010000, ...）
-  uint32_t inputAddr = DDR_ADDR + 0x10000;
+  const uint32_t inputBase = DDR_ADDR + cmdArea;
+  uint32_t inputAddr = inputBase;
   constexpr uint32_t inputSlot = 0x10000;
   for (size_t i = 0; i < inputs.size(); ++i) {
     FILE *fp = std::fopen(inputs[i].c_str(), "rb");
@@ -158,6 +166,13 @@ int main(int argc, char **argv) {
       continue;
     }
     const uint32_t descAddr = hexVal(f.at("desc"));
+    if (descAddr + 64 > inputBase) {
+      std::fprintf(stderr,
+                   "eclipse-run: descriptor 0x%x overlaps input area starting "
+                   "at 0x%x (pass a larger --cmd-area)\n",
+                   descAddr, inputBase);
+      return 2;
+    }
 
     if (insn.op == "DMA_LOAD" || insn.op == "DMA_STORE") {
       DMAParam desc{};

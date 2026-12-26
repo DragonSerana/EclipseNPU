@@ -111,6 +111,11 @@ KV cahce
     正好 对上了 RoPE公式 是 
     x0'=cosθx0-sinθx32
     x32'=sinθx0+cosθx32
+  需要 获取 cosθ_i,从0到 32,这就是cos_full,还有一个常量 就是 sinθ_i,从0到32,作为 常量 系数表，这就是sin_full，因为一对二维 向量 旋转 角度 相同。
+    x*cos_full +rotate_half(x) * sin_full
+  就是 x的 每个 标量 * cosθ_i.然后 sin的 话 ，后 32个 要取负值，所以 就是 
+    rotate_half(x) = concat(-x[32:64], x[0:32]) 
+  
   cos[m]和sin[m]由宿主预计算（ISA 里没有 sin/cos 单元，只能宿主算），尽量把seq往大了估
     
 3. Attention（自注意力，包含 Q@K^T + Softmax）

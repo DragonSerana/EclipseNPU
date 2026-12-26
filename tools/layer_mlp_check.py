@@ -24,7 +24,7 @@ SEQ = la.SEQ_PAD
 WORK = la.WORK
 E2E = la.E2E
 
-SHAPES_MLP = [(SEQ, HIDDEN), (1, HIDDEN), (1, 1),
+SHAPES_MLP = [(SEQ, HIDDEN), (1, HIDDEN), (1, 1), (1, 1),
               (HIDDEN, INTER), (HIDDEN, INTER), (INTER, HIDDEN)]
 
 
@@ -60,9 +60,9 @@ def mlp_ref_fp32(x, w):
 
 
 def run_step(tag, x, w, seed):
-    vals = [x, w["gamma_s"], w["c_eps"], w["Wg"], w["Wu"], w["Wd"]]
+    vals = [x, w["gamma_s"], w["c_eps"], w["c_scale"], w["Wg"], w["Wu"], w["Wd"]]
     paths = []
-    for name, v in zip(["x", "gamma_s", "c_eps", "Wg", "Wu", "Wd"], vals):
+    for name, v in zip(["x", "gamma_s", "c_eps", "c_scale", "Wg", "Wu", "Wd"], vals):
         p = os.path.join(WORK, f"{tag}_mlp_{name}.raw")
         v.astype(np.float16).tofile(p)
         paths.append(p)

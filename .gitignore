@@ -13,3 +13,6 @@ EclipseNPU.code-workspace
 
 # python 缓存
 __pycache__/
+
+# 本地下载的模型权重
+model/

@@ -7,8 +7,10 @@
 #scr2 = affine_map<(d0, d1) -> (0, 0)>
 
 func.func @layer_mlp(%X: memref<16x896xf16>, %gamma_s: memref<1x896xf16>, %c_eps: memref<1x1xf16>,
+                     %c_scale: memref<1x1xf16>,
                      %Wg: memref<896x4864xf16>, %Wu: memref<896x4864xf16>,
                      %Wd: memref<4864x896xf16>) -> memref<16x896xf16> {
+  %xs = memref.alloc() : memref<16x896xf16>
   %sumsq = memref.alloc() : memref<16x1xf16>
   %t = memref.alloc() : memref<16x1xf16>
   %inv = memref.alloc() : memref<16x1xf16>
@@ -21,15 +23,21 @@ func.func @layer_mlp(%X: memref<16x896xf16>, %gamma_s: memref<1x896xf16>, %c_eps
   %down = memref.alloc() : memref<16x896xf16>
   %Y = memref.alloc() : memref<16x896xf16>
 
-  // RMSNorm: sumsq = Σ x²
+  // RMSNorm: xs = X * (1/16) 防 sumsq 溢出 fp16，v0.3 VU fp32 后移除
+  linalg.generic {indexing_maps = [#id2, #scr2, #id2], iterator_types = ["parallel", "parallel"]}
+      ins(%X, %c_scale : memref<16x896xf16>, memref<1x1xf16>) outs(%xs : memref<16x896xf16>) {
+  ^bb0(%a: f16, %b: f16, %o: f16):
+    %r = arith.mulf %a, %b : f16
+    linalg.yield %r : f16
+  }
   linalg.generic {indexing_maps = [#id2, #col2], iterator_types = ["parallel", "reduction"]}
-      ins(%X : memref<16x896xf16>) outs(%sumsq : memref<16x1xf16>) {
+      ins(%xs : memref<16x896xf16>) outs(%sumsq : memref<16x1xf16>) {
   ^bb0(%in: f16, %acc: f16):
     %sq = arith.mulf %in, %in : f16
     %r = arith.addf %acc, %sq : f16
     linalg.yield %r : f16
   }
-  // t = sumsq + 896*eps
+  // t = sumsq + 896*eps/256
   linalg.generic {indexing_maps = [#id2, #scr2, #id2], iterator_types = ["parallel", "parallel"]}
       ins(%sumsq, %c_eps : memref<16x1xf16>, memref<1x1xf16>) outs(%t : memref<16x1xf16>) {
   ^bb0(%a: f16, %b: f16, %o: f16):
@@ -38,9 +46,9 @@ func.func @layer_mlp(%X: memref<16x896xf16>, %gamma_s: memref<1x896xf16>, %c_eps
   }
   // inv = rsqrt(t)
   linalg.rsqrt ins(%t : memref<16x1xf16>) outs(%inv : memref<16x1xf16>)
-  // xn1 = x * inv
+  // xn1 = xs * inv
   linalg.generic {indexing_maps = [#id2, #col2, #id2], iterator_types = ["parallel", "parallel"]}
-      ins(%X, %inv : memref<16x896xf16>, memref<16x1xf16>) outs(%xn1 : memref<16x896xf16>) {
+      ins(%xs, %inv : memref<16x896xf16>, memref<16x1xf16>) outs(%xn1 : memref<16x896xf16>) {
   ^bb0(%a: f16, %b: f16, %o: f16):
     %r = arith.mulf %a, %b : f16
     linalg.yield %r : f16

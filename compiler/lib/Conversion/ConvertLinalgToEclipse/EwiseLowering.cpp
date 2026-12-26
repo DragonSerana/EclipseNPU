@@ -318,17 +318,32 @@ public:
 
     auto smallType = mlir::cast<MemRefType>(op.getInputs()[smallIdx].getType());
     bool colBroadcast = false;
-    if (isId3(maps[smallIdx])) {
-      colBroadcast = false;
-    } else if (maps[smallIdx].getNumDims() == 3 &&
-               maps[smallIdx].getNumResults() == 3 &&
-               maps[smallIdx].getResult(0) == d0 &&
-               maps[smallIdx].getResult(1) == d1) {
-      auto zero = dyn_cast<AffineConstantExpr>(maps[smallIdx].getResult(2));
-      if (!zero || zero.getValue() != 0)
-        return failure();
+    bool rowBroadcast = false;
+    bool batchBroadcast = false;
+    auto isZeroExpr = [](AffineExpr e) {
+      auto c = dyn_cast<AffineConstantExpr>(e);
+      return c && c.getValue() == 0;
+    };
+    auto mSmall = maps[smallIdx];
+    if (isId3(mSmall)) {
+      // [B, M, N]
+    } else if (mSmall.getNumDims() == 3 && mSmall.getNumResults() == 3 &&
+               mSmall.getResult(0) == d0 && mSmall.getResult(1) == d1 &&
+               isZeroExpr(mSmall.getResult(2))) {
       colBroadcast = true;
       if (smallType.getShape()[2] != 1)
+        return failure();
+    } else if (mSmall.getNumDims() == 3 && mSmall.getNumResults() == 3 &&
+               mSmall.getResult(0) == d0 && isZeroExpr(mSmall.getResult(1)) &&
+               mSmall.getResult(2) == d2) {
+      rowBroadcast = true;
+      if (smallType.getShape()[1] != 1)
+        return failure();
+    } else if (mSmall.getNumDims() == 3 && mSmall.getNumResults() == 3 &&
+               isZeroExpr(mSmall.getResult(0)) && mSmall.getResult(1) == d1 &&
+               mSmall.getResult(2) == d2) {
+      batchBroadcast = true;
+      if (smallType.getShape()[0] != 1)
         return failure();
     } else {
       return failure();
@@ -344,15 +359,17 @@ public:
     const int64_t cols = outType.getShape()[2];
     BinOp kind = *bin;
 
+    Value zeroIdx = arith::ConstantIndexOp::create(rewriter, loc, 0);
     for (int64_t b = 0; b < batch; ++b) {
       Value bIdxVal = arith::ConstantIndexOp::create(rewriter, loc, b);
+      Value smallBatchVal = batchBroadcast ? zeroIdx : bIdxVal;
       Value bigTile = makeDdrTile(rewriter, loc, bigDDR, bIdxVal,
                                   rewriter.getIndexAttr(0),
                                   rewriter.getIndexAttr(0), rows, cols);
-      Value smallTile = makeDdrTile(rewriter, loc, smallDDR, bIdxVal,
-                                    rewriter.getIndexAttr(0),
-                                    rewriter.getIndexAttr(0), rows,
-                                    colBroadcast ? 1 : cols);
+      Value smallTile = makeDdrTile(
+          rewriter, loc, smallDDR, smallBatchVal, rewriter.getIndexAttr(0),
+          rewriter.getIndexAttr(0), rowBroadcast ? 1 : rows,
+          colBroadcast ? 1 : cols);
       Value outTile = makeDdrTile(rewriter, loc, outDDR, bIdxVal,
                                   rewriter.getIndexAttr(0),
                                   rewriter.getIndexAttr(0), rows, cols);

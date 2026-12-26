@@ -2,6 +2,7 @@
 #include "eclipse/Dialect/Eclipse/EclipseOps.h"
 #include "eclipse/Dialect/Eclipse/EclipseOps.h.inc"
 #include "eclipse/Dialect/Eclipse/Transforms/ElideCopiesPasses.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/PatternMatch.h"
@@ -10,6 +11,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include <optional>
 
 namespace mlir::eclipse {
 
@@ -22,9 +24,59 @@ struct Match {
   DmaLoadOp loadOp;
 };
 
-Value getCastSource(Value v) {
+struct MemKey {
+  Value root;
+  bool isWholeRoot = false;
+  bool valid = false;
+  SmallVector<int64_t, 4> offsets;
+  SmallVector<int64_t, 4> sizes;
+  SmallVector<int64_t, 4> strides;
+
+  bool exactEquals(const MemKey &o) const {
+    if (!valid || !o.valid || root != o.root)
+      return false;
+    if (isWholeRoot && o.isWholeRoot)
+      return true;
+    if (isWholeRoot != o.isWholeRoot)
+      return false;
+    return offsets == o.offsets && sizes == o.sizes && strides == o.strides;
+  }
+
+  /// 保守判断两个访问区间是否可能重叠；不确定时返回 true。
+  bool mayOverlap(const MemKey &o) const {
+    if (root != o.root)
+      return false;
+    if (!valid || !o.valid || isWholeRoot || o.isWholeRoot)
+      return true;
+    if (offsets.size() != o.offsets.size() || strides.size() != o.strides.size())
+      return true;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      if (strides[i] != 1 || o.strides[i] != 1)
+        return true;
+      int64_t a0 = offsets[i], a1 = offsets[i] + sizes[i];
+      int64_t b0 = o.offsets[i], b1 = o.offsets[i] + o.sizes[i];
+      if (a1 <= b0 || b1 <= a0)
+        return false;
+    }
+    return true;
+  }
+};
+
+std::optional<int64_t> constIndexVal(OpFoldResult ofr) {
+  if (auto v = getConstantIntValue(ofr))
+    return *v;
+  if (auto val = llvm::dyn_cast<Value>(ofr)) {
+    if (auto cst = val.getDefiningOp<arith::ConstantIndexOp>())
+      return cst.value();
+  }
+  return std::nullopt;
+}
+
+Value stripCasts(Value v) {
   while (auto *defOp = v.getDefiningOp()) {
     if (auto castOp = dyn_cast<memref::MemorySpaceCastOp>(defOp))
+      v = castOp.getSource();
+    else if (auto castOp = dyn_cast<memref::CastOp>(defOp))
       v = castOp.getSource();
     else
       break;
@@ -32,30 +84,55 @@ Value getCastSource(Value v) {
   return v;
 }
 
-bool viewOnlyFeedsStore(Operation *viewOp, DmaStoreOp storeOp) {
-  for (auto &vUse : viewOp->getResult(0).getUses()) {
-    Operation *v = vUse.getOwner();
-    if (v == storeOp.getOperation())
-      continue;
-    if (isa<memref::MemorySpaceCastOp, memref::SubViewOp>(v))
-      continue;
-    return false;
+MemKey makeMemKey(Value v) {
+  MemKey key;
+  v = stripCasts(v);
+  if (auto sub = v.getDefiningOp<memref::SubViewOp>()) {
+    Value base = stripCasts(sub.getSource());
+    // 只处理一层静态 subview，嵌套 subview 保守标为 invalid
+    if (base.getDefiningOp<memref::SubViewOp>()) {
+      key.root = stripCasts(base.getDefiningOp<memref::SubViewOp>().getSource());
+      while (auto outer = key.root.getDefiningOp<memref::SubViewOp>())
+        key.root = stripCasts(outer.getSource());
+      key.valid = false;
+      return key;
+    }
+    key.root = base;
+    for (auto ofr : sub.getMixedOffsets()) {
+      auto c = constIndexVal(ofr);
+      if (!c)
+        return key;
+      key.offsets.push_back(*c);
+    }
+    for (auto ofr : sub.getMixedSizes()) {
+      auto c = constIndexVal(ofr);
+      if (!c)
+        return key;
+      key.sizes.push_back(*c);
+    }
+    for (auto ofr : sub.getMixedStrides()) {
+      auto c = constIndexVal(ofr);
+      if (!c)
+        return key;
+      key.strides.push_back(*c);
+    }
+    key.valid = true;
+    return key;
   }
-  return true;
+  key.root = v;
+  key.isWholeRoot = true;
+  key.valid = true;
+  return key;
 }
 
-bool rootIsDead(DmaStoreOp storeOp) {
-  auto base = getCastSource(storeOp.getDst());
-
-  for (auto const &user : base.getUsers()) {
-    // 获取storeOp的存放DDR的value，找到他的使用者，必须是subview/castop
-    if (mlir::isa<memref::SubViewOp, memref::MemorySpaceCastOp>(user)) {
-      // 递归判断这个 value只能被store消费，穿透subview/castop搜索
-      if (!viewOnlyFeedsStore(user, storeOp))
-        return false;
-    } else {
+bool storeIsDead(DmaStoreOp storeOp, ArrayRef<DmaLoadOp> remainingLoads) {
+  MemKey sKey = makeMemKey(storeOp.getDst());
+  if (!sKey.root || llvm::isa<BlockArgument>(sKey.root))
+    return false;
+  for (DmaLoadOp loadOp : remainingLoads) {
+    MemKey lKey = makeMemKey(loadOp.getSrc());
+    if (sKey.mayOverlap(lKey))
       return false;
-    }
   }
   return true;
 }
@@ -68,24 +145,34 @@ public:
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    llvm::SmallVector<Match, 4> matchList;
-    DenseMap<Value, DmaStoreOp> lastStore;
+    llvm::SmallVector<Match, 16> matchList;
+    DenseMap<Value, SmallVector<std::pair<MemKey, DmaStoreOp>, 8>> lastStores;
 
     module->walk([&](Operation *op) {
       if (auto storeOp = dyn_cast<DmaStoreOp>(op)) {
-        Value storeKey = getCastSource(storeOp.getDst());
-        lastStore[storeKey] = storeOp;
+        MemKey sKey = makeMemKey(storeOp.getDst());
+        auto &entries = lastStores[sKey.root];
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [&](const auto &e) {
+                                       return sKey.mayOverlap(e.first);
+                                     }),
+                      entries.end());
+        if (sKey.valid)
+          entries.push_back({sKey, storeOp});
       } else if (auto loadOp = dyn_cast<DmaLoadOp>(op)) {
-        Value loadKey = getCastSource(loadOp.getSrc());
-        auto it = lastStore.find(loadKey);
-        if (it == lastStore.end())
+        MemKey lKey = makeMemKey(loadOp.getSrc());
+        if (!lKey.valid)
           return;
-
-        auto storeOp = it->second;
-        if (storeOp->getBlock() != loadOp->getBlock())
+        auto it = lastStores.find(lKey.root);
+        if (it == lastStores.end())
           return;
-
-        matchList.push_back({storeOp, loadOp});
+        for (const auto &entry : it->second) {
+          if (entry.first.exactEquals(lKey) &&
+              entry.second->getBlock() == loadOp->getBlock()) {
+            matchList.push_back({entry.second, loadOp});
+            break;
+          }
+        }
       }
     });
 
@@ -102,12 +189,14 @@ public:
       m.loadOp.erase();
     }
 
+    SmallVector<DmaLoadOp, 32> remainingLoads;
+    module->walk([&](DmaLoadOp loadOp) { remainingLoads.push_back(loadOp); });
+
     DenseSet<DmaStoreOp> done;
     for (auto &m : matchList) {
       if (!done.insert(m.storeOp).second)
         continue;
-
-      if (rootIsDead(m.storeOp))
+      if (storeIsDead(m.storeOp, remainingLoads))
         m.storeOp.erase();
     }
 

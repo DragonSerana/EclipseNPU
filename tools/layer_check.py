@@ -33,15 +33,11 @@ SHAPES_MLP = lm.SHAPES_MLP
 def attn_ref_prefill(w, x, cosQ, sinQ, cosK, sinK, mask):
     """attention 块的逐算子 fp16 参考（prefill）。返回 YA [16,896] 与缓存行。"""
     xn = la.rms_norm(x, w["gamma_s"], w["c_eps"])
-    Q = np.stack([la.cap(xn, w["Wq"][h]) for h in range(HEADS)])
-    Qs = np.stack([la.cap(xn, w["Wqs"][h]) for h in range(HEADS)])
-    K = np.stack([la.cap(xn, w["Wk"][k]) for k in range(KV_HEADS)])
-    Ks = np.stack([la.cap(xn, w["Wks"][k]) for k in range(KV_HEADS)])
-    V = np.stack([la.cap(xn, w["Wv"][k]) for k in range(KV_HEADS)])
-    QR = la.f16(la.f16(Q.astype(np.float32) * cosQ.astype(np.float32)) +
-                la.f16(Qs.astype(np.float32) * sinQ.astype(np.float32)))
-    KR = la.f16(la.f16(K.astype(np.float32) * cosK.astype(np.float32)) +
-                la.f16(Ks.astype(np.float32) * sinK.astype(np.float32)))
+    Q = np.stack([la.f16(la.cap(xn, w["Wq"][h]).astype(np.float32) + w["bq"][h].astype(np.float32)) for h in range(HEADS)])
+    K = np.stack([la.f16(la.cap(xn, w["Wk"][k]).astype(np.float32) + w["bk"][k].astype(np.float32)) for k in range(KV_HEADS)])
+    V = np.stack([la.f16(la.cap(xn, w["Wv"][k]).astype(np.float32) + w["bv"][k].astype(np.float32)) for k in range(KV_HEADS)])
+    QR = la.apply_rope_split_fp16(Q, cosQ, sinQ)
+    KR = la.apply_rope_split_fp16(K, cosK, sinK)
     S = np.stack([la.cap(QR[h].astype(np.float32), KR[h // (HEADS // KV_HEADS)].astype(np.float32).T)
                   for h in range(HEADS)])
     O = la.fp16_attention(S, mask, V)
@@ -51,16 +47,12 @@ def attn_ref_prefill(w, x, cosQ, sinQ, cosK, sinK, mask):
 
 def attn_ref_decode(w, x, cosQ, sinQ, cosK, sinK, mask, cacheK, cacheV, pos):
     xn = la.rms_norm(x, w["gamma_s"], w["c_eps"])
-    Q = np.stack([la.cap(xn, w["Wq"][h]) for h in range(HEADS)])
-    Qs = np.stack([la.cap(xn, w["Wqs"][h]) for h in range(HEADS)])
+    Q = np.stack([la.f16(la.cap(xn, w["Wq"][h]).astype(np.float32) + w["bq"][h].astype(np.float32)) for h in range(HEADS)])
     xrow = xn[0:1]
-    K = np.stack([la.cap(xrow, w["Wk"][k]) for k in range(KV_HEADS)])
-    Ks = np.stack([la.cap(xrow, w["Wks"][k]) for k in range(KV_HEADS)])
-    V = np.stack([la.cap(xrow, w["Wv"][k]) for k in range(KV_HEADS)])
-    QR = la.f16(la.f16(Q.astype(np.float32) * cosQ.astype(np.float32)) +
-                la.f16(Qs.astype(np.float32) * sinQ.astype(np.float32)))
-    KR = la.f16(la.f16(K.astype(np.float32) * cosK.astype(np.float32)) +
-                la.f16(Ks.astype(np.float32) * sinK.astype(np.float32)))
+    K = np.stack([la.f16(la.cap(xrow, w["Wk"][k]).astype(np.float32) + w["bk"][k].astype(np.float32)) for k in range(KV_HEADS)])
+    V = np.stack([la.f16(la.cap(xrow, w["Wv"][k]).astype(np.float32) + w["bv"][k].astype(np.float32)) for k in range(KV_HEADS)])
+    QR = la.apply_rope_split_fp16(Q, cosQ, sinQ)
+    KR = la.apply_rope_split_fp16(K, cosK, sinK)
     refK = cacheK.copy()
     refV = cacheV.copy()
     refK[:, pos] = KR[:, 0]
@@ -93,9 +85,8 @@ def main():
     w.update(lm.make_mlp_weights(rng))
     xrng = np.random.default_rng(a.seed + 100)
 
-    attn_names = ["x", "gamma_s", "c_eps", "Wq", "Wqs", "Wk", "Wks", "Wv", "Wo",
-                  "cosQ", "sinQ", "cosK", "sinK", "mask", "cacheK", "cacheV"]
-    mlp_names = ["x", "gamma_s", "c_eps", "Wg", "Wu", "Wd"]
+    attn_names = la.ATTN_NAMES
+    mlp_names = ["x", "gamma_s", "c_eps", "c_scale", "Wg", "Wu", "Wd"]
 
     cacheK = np.zeros((KV_HEADS, la.SEQ_PAD, la.HEAD_DIM), dtype=np.float16)
     cacheV = np.zeros((KV_HEADS, la.SEQ_PAD, la.HEAD_DIM), dtype=np.float16)
@@ -117,15 +108,17 @@ def main():
             shapes = la.SHAPES_DECODE
             real = np.arange(1)
 
-        attn_vals = [x, w["gamma_s"], w["c_eps"], w["Wq"], w["Wqs"], w["Wk"], w["Wks"],
-                     w["Wv"], w["Wo"], cosQ, sinQ, cosK, sinK, mask, cacheK, cacheV]
+        attn_vals = [
+            x, w["gamma_s"], w["c_eps"], w["c_scale"], w["Wq"], w["Wk"], w["Wv"], w["Wo"],
+            w["bq"], w["bk"], w["bv"], cosQ, sinQ, cosK, sinK, mask, cacheK, cacheV,
+        ]
         paths = write_inputs(step, attn_names, attn_vals)
         addrs = la.arg_addrs(shapes)
         ck_path = os.path.join(WORK, f"{step}_attn_cacheK.raw")
         cv_path = os.path.join(WORK, f"{step}_attn_cacheV.raw")
         ya_path = os.path.join(WORK, f"{step}_attn_YA.raw")
-        dumps = [(addrs[14], 2 * 16 * la.HEAD_DIM * 2, ck_path),
-                 (addrs[15], 2 * 16 * la.HEAD_DIM * 2, cv_path)]
+        dumps = [(addrs[la.CACHE_K_IDX], 2 * 16 * la.HEAD_DIM * 2, ck_path),
+                 (addrs[la.CACHE_V_IDX], 2 * 16 * la.HEAD_DIM * 2, cv_path)]
         cyc_a, hz_a = la.run_kernel(os.path.join(E2E, f"layer_attn_{step}.mlir"),
                                     os.path.join(WORK, f"{step}_attn.easm"), paths, dumps,
                                     ya_path, la.SEQ_PAD * HIDDEN * 2)
@@ -133,7 +126,6 @@ def main():
         kc = np.fromfile(ck_path, dtype=np.float16).reshape(KV_HEADS, la.SEQ_PAD, la.HEAD_DIM)
         vc = np.fromfile(cv_path, dtype=np.float16).reshape(KV_HEADS, la.SEQ_PAD, la.HEAD_DIM)
 
-        # ---- attention 参考 ----
         if pos is None:
             YA_ref, KRr, Vr = attn_ref_prefill(w, x, cosQ, sinQ, cosK, sinK, mask)
             with np.errstate(invalid="ignore"):
@@ -148,8 +140,7 @@ def main():
             k_ok = np.array_equal(kc[:, pos], refK[:, pos]) and np.array_equal(kc[:, :pos], refK[:, :pos])
             v_ok = np.array_equal(vc[:, pos], refV[:, pos]) and np.array_equal(vc[:, :pos], refV[:, :pos])
 
-        # ---- MLP ----
-        mlp_vals = [YA, w["gamma_s"], w["c_eps"], w["Wg"], w["Wu"], w["Wd"]]
+        mlp_vals = [YA, w["gamma_s"], w["c_eps"], w["c_scale"], w["Wg"], w["Wu"], w["Wd"]]
         mlp_paths = write_inputs(f"{step}_mlp", mlp_names, mlp_vals)
         y_path = os.path.join(WORK, f"{step}_layer_Y.raw")
         cyc_m, hz_m = la.run_kernel(os.path.join(E2E, "layer_mlp.mlir"),
@@ -157,7 +148,6 @@ def main():
                                     y_path, la.SEQ_PAD * HIDDEN * 2)
         Y = np.fromfile(y_path, dtype=np.float16).reshape(la.SEQ_PAD, HIDDEN)
 
-        # ---- 整层参考 ----
         with np.errstate(invalid="ignore"):
             Y_ref = lm.mlp_ref_fp16(YA_ref, w)
             Y_f32 = lm.mlp_ref_fp32(YAf, w)

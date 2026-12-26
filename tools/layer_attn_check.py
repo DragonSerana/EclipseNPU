@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""H3.5 单层 attention 的对拍脚手架：生成权重/输入 -> 编译 -> 跑 -> 对 PyTorch fp16 参考。
+"""H3.5 单层 attention 的对拍脚手架：生成权重/输入 -> 编译 -> 跑 -> 对参考。
 
-测试的块：RMSNorm -> QKV 投影（head-major）-> RoPE -> GQA attention（14 Q 头 / 2 KV 头）
--> 输出投影（跨 head 求和）-> 残差。三步：prefill 8 token（pad 到 16）、decode 第 1/2 步
-（缓存追加）。
+测试的块：RMSNorm -> QKV 投影(+bias, head-major) -> RoPE(Q1/Q2) -> GQA attention
+（14 Q 头 / 2 KV 头）-> 输出投影（跨 head 求和）-> 残差。
+三步：prefill 8 token（pad 到 16）、decode 第 1/2 步（缓存追加）。
 
 用法:
     python3 tools/layer_attn_check.py [--steps prefill,decode1,decode2] [--seed 0]
@@ -27,8 +27,10 @@ HIDDEN = 896
 HEADS = 14
 KV_HEADS = 2
 HEAD_DIM = 64
+HALF_DIM = HEAD_DIM // 2
 SEQ_PAD = 16
 EPS = 1e-6
+RMS_SCALE = 1.0 / 16.0
 THETA = 1e6
 SCALE = 1.0 / math.sqrt(HEAD_DIM)
 DDR_ADDR = 0x40000000
@@ -56,32 +58,40 @@ def cap(a, b):
     return f16(a.astype(np.float32) @ b.astype(np.float32))
 
 
-def rms_norm(x, gamma_s, c_eps):
-    """镜像 kernel：sumsq(fp32->fp16) -> +c -> rsqrt -> x*inv -> *gamma_s，每步舍 fp16。"""
-    xf = x.astype(np.float32)
-    sumsq = f16((xf * xf).sum(-1))[:, None]
-    t = f16(sumsq.astype(np.float32) + c_eps.astype(np.float32))
+def rms_norm(x, gamma_s, c_eps_s, c_scale=None):
+    """镜像 kernel：xs = x * (1/16) -> sumsq -> +c_eps_s -> rsqrt -> xs*inv -> *gamma_s。"""
+    s = np.array([[RMS_SCALE]], dtype=np.float16) if c_scale is None else c_scale
+    xs = f16(x.astype(np.float32) * s.astype(np.float32))
+    xsf = xs.astype(np.float32)
+    sumsq = f16((xsf * xsf).sum(-1))[:, None]
+    t = f16(sumsq.astype(np.float32) + c_eps_s.astype(np.float32))
     inv = f16(1.0 / np.sqrt(t.astype(np.float32)))
-    xn1 = f16(xf * inv)
+    xn1 = f16(xsf * inv)
     xn = f16(xn1.astype(np.float32) * gamma_s.astype(np.float32))
     return xn
 
 
-def rotate_half_matrix():
-    p = np.zeros((HEAD_DIM, HEAD_DIM), dtype=np.float32)
-    for j in range(HEAD_DIM):
-        if j < HEAD_DIM // 2:
-            p[j + HEAD_DIM // 2, j] = -1.0
-        else:
-            p[j - HEAD_DIM // 2, j] = 1.0
-    return p
+def rotate_half(x):
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return np.concatenate([-x2, x1], axis=-1)
 
 
-def rope_cos_sin(pos, head_dim, theta):
+def rope_cos_sin_half(pos, head_dim, theta):
     inv_freq = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim))
     freqs = np.outer(np.asarray(pos, dtype=np.float64), inv_freq)
-    emb = np.concatenate([freqs, freqs], axis=-1)
-    return f16(np.cos(emb)), f16(np.sin(emb))
+    return f16(np.cos(freqs)), f16(np.sin(freqs))
+
+
+def apply_rope_split_fp16(X, cos_h, sin_h):
+    """镜像 kernel 的 Q1/Q2 拆两半法（每步 fp16 舍入）。X: [H,S,D], cos_h/sin_h: [1,S,D/2]。"""
+    x1 = X[..., :HALF_DIM].astype(np.float32)
+    x2 = X[..., HALF_DIM:].astype(np.float32)
+    c = cos_h.astype(np.float32)
+    s = sin_h.astype(np.float32)
+    r1 = f16(f16(x1 * c).astype(np.float32) - f16(x2 * s).astype(np.float32))
+    r2 = f16(f16(x2 * c).astype(np.float32) + f16(x1 * s).astype(np.float32))
+    return np.concatenate([r1, r2], axis=-1)
 
 
 def fp16_attention(S, mask, V_cache):
@@ -110,31 +120,26 @@ def o_proj_heads(O, Wo):
 
 
 def make_weights(rng):
-    P = rotate_half_matrix()
     wq = rng.standard_normal((HEADS, HIDDEN, HEAD_DIM)).astype(np.float32) / math.sqrt(HIDDEN)
     wq = f16(wq * SCALE)  # scale 折进 Q 的权重
     wk = f16(rng.standard_normal((KV_HEADS, HIDDEN, HEAD_DIM)) / math.sqrt(HIDDEN))
     wv = f16(rng.standard_normal((KV_HEADS, HIDDEN, HEAD_DIM)) / math.sqrt(HIDDEN))
     wo = f16(rng.standard_normal((HEADS, HEAD_DIM, HIDDEN)) / math.sqrt(HEAD_DIM))
-    wqs = f16(np.matmul(wq.astype(np.float32), P))
-    wks = f16(np.matmul(wk.astype(np.float32), P))
+    bq = f16(0.05 * rng.standard_normal((HEADS, 1, HEAD_DIM)) * SCALE)
+    bk = f16(0.05 * rng.standard_normal((KV_HEADS, 1, HEAD_DIM)))
+    bv = f16(0.05 * rng.standard_normal((KV_HEADS, 1, HEAD_DIM)))
     gamma = f16(1.0 + 0.1 * rng.standard_normal(HIDDEN))
-    # kernel: t = sumsq + 896*eps, inv = rsqrt(t), y = x * inv * gamma_s；
-    # 要对上 rmsnorm 的 1/sqrt(mean+eps) = sqrt(896)/sqrt(sumsq+896eps)，gamma_s 要乘 sqrt(896)
     gamma_s = f16(gamma.astype(np.float32) * math.sqrt(HIDDEN))
-    c_eps = f16(np.array([[HIDDEN * EPS]], dtype=np.float32))
+    c_scale = f16(np.array([[RMS_SCALE]], dtype=np.float32))
+    c_eps = f16(np.array([[HIDDEN * EPS * RMS_SCALE * RMS_SCALE]], dtype=np.float32))
     return {
-        "Wq": wq, "Wqs": wqs, "Wk": wk, "Wks": wks, "Wv": wv, "Wo": wo,
-        "gamma_s": gamma_s.reshape(1, HIDDEN), "c_eps": c_eps,
+        "Wq": wq, "Wk": wk, "Wv": wv, "Wo": wo,
+        "bq": bq, "bk": bk, "bv": bv,
+        "gamma_s": gamma_s.reshape(1, HIDDEN), "c_eps": c_eps, "c_scale": c_scale,
     }
 
 
 def causal_mask(rows, keys, valid_q, valid_k, qpos, kpos):
-    """mask[h, q, k] = 0 可见 / -inf 不可见。
-
-    prefill：qpos/kpos 就是 pad 后的位置，要求 k <= q（因果），真实行 == 真实列。
-    decode：qpos 是当前 token 的位置，kpos 是 0..SEQ_PAD-1，要求 kpos <= qpos（含自己）。
-    """
     mask = np.full((rows, keys), -np.inf, dtype=np.float32)
     for q in range(min(valid_q, rows)):
         for k in range(keys):
@@ -148,14 +153,10 @@ def gen_prefill(seed):
     w = make_weights(rng)
     x = np.zeros((SEQ_PAD, HIDDEN), dtype=np.float16)
     x[:8] = h16(rng.standard_normal((8, HIDDEN)))
-    cosQ, sinQ = rope_cos_sin(np.arange(SEQ_PAD), HEAD_DIM, THETA)
-    cosQ = h16(np.broadcast_to(cosQ, (HEADS, SEQ_PAD, HEAD_DIM)).copy())
-    sinQ = h16(np.broadcast_to(sinQ, (HEADS, SEQ_PAD, HEAD_DIM)).copy())
-    cosK, sinK = rope_cos_sin(np.arange(SEQ_PAD), HEAD_DIM, THETA)
-    cosK = h16(np.broadcast_to(cosK, (KV_HEADS, SEQ_PAD, HEAD_DIM)).copy())
-    sinK = h16(np.broadcast_to(sinK, (KV_HEADS, SEQ_PAD, HEAD_DIM)).copy())
-    # 真实行 0..7 的 mask 不受影响（key > q 照样 -inf）；padding 行给出有限 mask，
-    # 避免 NaN 行（padding 行的输出忽略，但 NaN 传播到下一步会污染调试）。
+    cosQ, sinQ = rope_cos_sin_half(np.arange(SEQ_PAD), HEAD_DIM, THETA)
+    cosQ = cosQ.reshape(1, SEQ_PAD, HALF_DIM)
+    sinQ = sinQ.reshape(1, SEQ_PAD, HALF_DIM)
+    cosK, sinK = cosQ.copy(), sinQ.copy()
     m = causal_mask(SEQ_PAD, SEQ_PAD, SEQ_PAD, SEQ_PAD, np.arange(SEQ_PAD), np.arange(SEQ_PAD))
     mask = h16(np.broadcast_to(m, (HEADS, SEQ_PAD, SEQ_PAD)).copy())
     cache = np.zeros((KV_HEADS, SEQ_PAD, HEAD_DIM), dtype=np.float16)
@@ -163,31 +164,15 @@ def gen_prefill(seed):
 
 
 def gen_decode(seed, pos, cacheK, cacheV, x):
-    """decode 的 query 也 pad 到 16 行（行 0 是真实 token）；K 侧只算 1 行（写 cache[*, pos, :]）。"""
-    cosQ, sinQ = rope_cos_sin([pos], HEAD_DIM, THETA)
-    cosQ = h16(np.broadcast_to(cosQ, (HEADS, 16, HEAD_DIM)).copy())
-    sinQ = h16(np.broadcast_to(sinQ, (HEADS, 16, HEAD_DIM)).copy())
-    cosK, sinK = rope_cos_sin([pos], HEAD_DIM, THETA)
-    cosK = h16(np.broadcast_to(cosK, (KV_HEADS, 1, HEAD_DIM)).copy())
-    sinK = h16(np.broadcast_to(sinK, (KV_HEADS, 1, HEAD_DIM)).copy())
+    cosQ, sinQ = rope_cos_sin_half([pos], HEAD_DIM, THETA)
+    cosQ = h16(np.broadcast_to(cosQ.reshape(1, 1, HALF_DIM), (1, 16, HALF_DIM)).copy())
+    sinQ = h16(np.broadcast_to(sinQ.reshape(1, 1, HALF_DIM), (1, 16, HALF_DIM)).copy())
+    cosK, sinK = rope_cos_sin_half([pos], HEAD_DIM, THETA)
+    cosK = cosK.reshape(1, 1, HALF_DIM)
+    sinK = sinK.reshape(1, 1, HALF_DIM)
     m = causal_mask(16, SEQ_PAD, 16, SEQ_PAD, np.full(16, pos), np.arange(SEQ_PAD))
     mask = h16(np.broadcast_to(m, (HEADS, 16, SEQ_PAD)).copy())
     return cosQ, sinQ, cosK, sinK, mask
-
-
-def ref_step(w, x, cosQ, sinQ, cosK, sinK, mask, cacheK, cacheV, rows):
-    """镜像 kernel 的参考（fp16 每步舍入）。x 的行数 = rows（prefill=16 pad / decode=1）。"""
-    xn = rms_norm(x, w["gamma_s"], w["c_eps"])
-    Q = np.stack([cap(xn, w["Wq"][h]) for h in range(HEADS)])
-    Qs = np.stack([cap(xn, w["Wqs"][h]) for h in range(HEADS)])
-    K = np.stack([cap(xn, w["Wk"][k]) for k in range(KV_HEADS)])
-    Ks = np.stack([cap(xn, w["Wks"][k]) for k in range(KV_HEADS)])
-    V = np.stack([cap(xn, w["Wv"][k]) for k in range(KV_HEADS)])
-    QR = f16(f16(Q.astype(np.float32) * cosQ.astype(np.float32)) + f16(Qs.astype(np.float32) * sinQ.astype(np.float32)))
-    KR = f16(f16(K.astype(np.float32) * cosK.astype(np.float32)) + f16(Ks.astype(np.float32) * sinK.astype(np.float32)))
-    newK = cacheK.copy()
-    newV = cacheV.copy()
-    return QR, KR, V, newK, newV
 
 
 def parse_stores(easm):
@@ -244,11 +229,7 @@ def arg_addrs(shapes):
 
 
 def fp32_ref_step(w, x, cosQ, sinQ, cosK, sinK, mask, cacheK, cacheV, pos=None):
-    """纯 fp32 的"真值"参考（不模拟逐算子 fp16 舍入），用来验证数学上对得上。
-
-    pos=None: prefill（K/V 写 [0:16]）；pos=k: decode（K/V 只写第 k 行，K 用 x 的第 0 行）。
-    """
-    P = rotate_half_matrix()
+    """纯 fp32 真值参考（不模拟逐算子 fp16 舍入）。"""
     xf = x.astype(np.float32)
     gamma = w["gamma_s"].astype(np.float32) / math.sqrt(HIDDEN)
     xn = xf / np.sqrt((xf * xf).mean(-1, keepdims=True) + EPS) * gamma
@@ -257,11 +238,18 @@ def fp32_ref_step(w, x, cosQ, sinQ, cosK, sinK, mask, cacheK, cacheV, pos=None):
     Wk = w["Wk"].astype(np.float32)
     Wv = w["Wv"].astype(np.float32)
     Wo = w["Wo"].astype(np.float32)
-    Q = np.stack([xn @ Wq[h] for h in range(HEADS)])
-    K = np.stack([xk @ Wk[k] for k in range(KV_HEADS)])
-    V = np.stack([xk @ Wv[k] for k in range(KV_HEADS)])
-    Qr = Q * cosQ.astype(np.float32) + np.einsum("hqd,de->hqe", Q, P) * sinQ.astype(np.float32)
-    Kr = K * cosK.astype(np.float32) + np.einsum("kqd,de->kqe", K, P) * sinK.astype(np.float32)
+    bq = w["bq"].astype(np.float32)
+    bk = w["bk"].astype(np.float32)
+    bv = w["bv"].astype(np.float32)
+    Q = np.stack([xn @ Wq[h] + bq[h] for h in range(HEADS)])
+    K = np.stack([xk @ Wk[k] + bk[k] for k in range(KV_HEADS)])
+    V = np.stack([xk @ Wv[k] + bv[k] for k in range(KV_HEADS)])
+    cQ = np.concatenate([cosQ.astype(np.float32), cosQ.astype(np.float32)], axis=-1)
+    sQ = np.concatenate([sinQ.astype(np.float32), sinQ.astype(np.float32)], axis=-1)
+    cK = np.concatenate([cosK.astype(np.float32), cosK.astype(np.float32)], axis=-1)
+    sK = np.concatenate([sinK.astype(np.float32), sinK.astype(np.float32)], axis=-1)
+    Qr = Q * cQ + rotate_half(Q) * sQ
+    Kr = K * cK + rotate_half(K) * sK
     refK = cacheK.astype(np.float32).copy()
     refV = cacheV.astype(np.float32).copy()
     if pos is None:
@@ -288,21 +276,33 @@ def reduce_metrics(C, R):
     return cos, err
 
 
-SHAPES_PREFILL = [(16, HIDDEN), (1, HIDDEN), (1, 1), (HEADS, HIDDEN, HEAD_DIM),
-                  (HEADS, HIDDEN, HEAD_DIM), (KV_HEADS, HIDDEN, HEAD_DIM),
-                  (KV_HEADS, HIDDEN, HEAD_DIM), (KV_HEADS, HIDDEN, HEAD_DIM),
-                  (HEADS, HEAD_DIM, HIDDEN), (HEADS, 16, HEAD_DIM),
-                  (HEADS, 16, HEAD_DIM), (KV_HEADS, 16, HEAD_DIM),
-                  (KV_HEADS, 16, HEAD_DIM), (HEADS, 16, 16),
-                  (KV_HEADS, 16, HEAD_DIM), (KV_HEADS, 16, HEAD_DIM)]
+ATTN_NAMES = [
+    "x", "gamma_s", "c_eps", "c_scale", "Wq", "Wk", "Wv", "Wo", "bq", "bk", "bv",
+    "cosQ", "sinQ", "cosK", "sinK", "mask", "cacheK", "cacheV",
+]
 
-SHAPES_DECODE = [(16, HIDDEN), (1, HIDDEN), (1, 1), (HEADS, HIDDEN, HEAD_DIM),
-                 (HEADS, HIDDEN, HEAD_DIM), (KV_HEADS, HIDDEN, HEAD_DIM),
-                 (KV_HEADS, HIDDEN, HEAD_DIM), (KV_HEADS, HIDDEN, HEAD_DIM),
-                 (HEADS, HEAD_DIM, HIDDEN), (HEADS, 16, HEAD_DIM),
-                 (HEADS, 16, HEAD_DIM), (KV_HEADS, 1, HEAD_DIM),
-                 (KV_HEADS, 1, HEAD_DIM), (HEADS, 16, 16),
-                 (KV_HEADS, 16, HEAD_DIM), (KV_HEADS, 16, HEAD_DIM)]
+SHAPES_PREFILL = [
+    (16, HIDDEN), (1, HIDDEN), (1, 1), (1, 1),
+    (HEADS, HIDDEN, HEAD_DIM), (KV_HEADS, HIDDEN, HEAD_DIM),
+    (KV_HEADS, HIDDEN, HEAD_DIM), (HEADS, HEAD_DIM, HIDDEN),
+    (HEADS, 1, HEAD_DIM), (KV_HEADS, 1, HEAD_DIM), (KV_HEADS, 1, HEAD_DIM),
+    (1, 16, HALF_DIM), (1, 16, HALF_DIM),
+    (1, 16, HALF_DIM), (1, 16, HALF_DIM),
+    (HEADS, 16, 16), (KV_HEADS, 16, HEAD_DIM), (KV_HEADS, 16, HEAD_DIM),
+]
+
+SHAPES_DECODE = [
+    (16, HIDDEN), (1, HIDDEN), (1, 1), (1, 1),
+    (HEADS, HIDDEN, HEAD_DIM), (KV_HEADS, HIDDEN, HEAD_DIM),
+    (KV_HEADS, HIDDEN, HEAD_DIM), (HEADS, HEAD_DIM, HIDDEN),
+    (HEADS, 1, HEAD_DIM), (KV_HEADS, 1, HEAD_DIM), (KV_HEADS, 1, HEAD_DIM),
+    (1, 16, HALF_DIM), (1, 16, HALF_DIM),
+    (1, 1, HALF_DIM), (1, 1, HALF_DIM),
+    (HEADS, 16, 16), (KV_HEADS, 16, HEAD_DIM), (KV_HEADS, 16, HEAD_DIM),
+]
+
+CACHE_K_IDX = 16
+CACHE_V_IDX = 17
 
 
 def main():
@@ -312,39 +312,34 @@ def main():
     a = ap.parse_args()
 
     os.makedirs(WORK, exist_ok=True)
-    w, x, cosQ, sinQ, cosK, sinK, mask, cache = gen_prefill(a.seed)
-    names = ["x", "gamma_s", "c_eps", "Wq", "Wqs", "Wk", "Wks", "Wv", "Wo",
-             "cosQ", "sinQ", "cosK", "sinK", "mask", "cacheK", "cacheV"]
+    w, x, cosQ, sinQ, cosK, sinK, mask, _ = gen_prefill(a.seed)
     rng = np.random.default_rng(a.seed + 100)
 
     all_ok = True
     cacheK = np.zeros((KV_HEADS, SEQ_PAD, HEAD_DIM), dtype=np.float16)
     cacheV = np.zeros((KV_HEADS, SEQ_PAD, HEAD_DIM), dtype=np.float16)
 
-    def write_inputs(tag, vals, shapes):
+    def write_inputs(tag, vals):
         paths = []
-        for n, v in zip(names, vals):
+        for n, v in zip(ATTN_NAMES, vals):
             p = os.path.join(WORK, f"{tag}_{n}.raw")
             v.astype(np.float16).tofile(p)
             paths.append(p)
         return paths
 
-    def steps_iter():
-        for s in a.steps.split(","):
-            yield s
-
     # ---------------- prefill ----------------
     if "prefill" in a.steps:
-        steps = (mask, cacheK, cacheV)
-        vals = [x, w["gamma_s"], w["c_eps"], w["Wq"], w["Wqs"], w["Wk"], w["Wks"],
-                w["Wv"], w["Wo"], cosQ, sinQ, cosK, sinK, mask, cacheK, cacheV]
-        paths = write_inputs("prefill", vals, SHAPES_PREFILL)
+        vals = [
+            x, w["gamma_s"], w["c_eps"], w["c_scale"], w["Wq"], w["Wk"], w["Wv"], w["Wo"],
+            w["bq"], w["bk"], w["bv"], cosQ, sinQ, cosK, sinK, mask, cacheK, cacheV,
+        ]
+        paths = write_inputs("prefill", vals)
         addrs = arg_addrs(SHAPES_PREFILL)
         ck_path = os.path.join(WORK, "prefill_cacheK.raw")
         cv_path = os.path.join(WORK, "prefill_cacheV.raw")
         y_path = os.path.join(WORK, "prefill_Y.raw")
-        dumps = [(addrs[14], 2 * 16 * HEAD_DIM * 2, ck_path),
-                 (addrs[15], 2 * 16 * HEAD_DIM * 2, cv_path)]
+        dumps = [(addrs[CACHE_K_IDX], 2 * 16 * HEAD_DIM * 2, ck_path),
+                 (addrs[CACHE_V_IDX], 2 * 16 * HEAD_DIM * 2, cv_path)]
         cycle, hz_ok = run_kernel(os.path.join(E2E, "layer_attn_prefill.mlir"),
                                   os.path.join(WORK, "prefill.easm"), paths, dumps,
                                   y_path, 16 * HIDDEN * 2)
@@ -352,17 +347,12 @@ def main():
         kc = np.fromfile(ck_path, dtype=np.float16).reshape(KV_HEADS, 16, HEAD_DIM)
         vc = np.fromfile(cv_path, dtype=np.float16).reshape(KV_HEADS, 16, HEAD_DIM)
 
-        # ---- reference ----
         xn = rms_norm(x, w["gamma_s"], w["c_eps"])
-        Q = np.stack([cap(xn, w["Wq"][h]) for h in range(HEADS)])
-        Qs = np.stack([cap(xn, w["Wqs"][h]) for h in range(HEADS)])
-        K = np.stack([cap(xn, w["Wk"][k]) for k in range(KV_HEADS)])
-        Ks = np.stack([cap(xn, w["Wks"][k]) for k in range(KV_HEADS)])
-        V = np.stack([cap(xn, w["Wv"][k]) for k in range(KV_HEADS)])
-        QRr = f16(f16(Q.astype(np.float32) * cosQ.astype(np.float32)) +
-                  f16(Qs.astype(np.float32) * sinQ.astype(np.float32)))
-        KRr = f16(f16(K.astype(np.float32) * cosK.astype(np.float32)) +
-                  f16(Ks.astype(np.float32) * sinK.astype(np.float32)))
+        Q = np.stack([f16(cap(xn, w["Wq"][h]).astype(np.float32) + w["bq"][h].astype(np.float32)) for h in range(HEADS)])
+        K = np.stack([f16(cap(xn, w["Wk"][k]).astype(np.float32) + w["bk"][k].astype(np.float32)) for k in range(KV_HEADS)])
+        V = np.stack([f16(cap(xn, w["Wv"][k]).astype(np.float32) + w["bv"][k].astype(np.float32)) for k in range(KV_HEADS)])
+        QRr = apply_rope_split_fp16(Q, cosQ, sinQ)
+        KRr = apply_rope_split_fp16(K, cosK, sinK)
         S = np.zeros((HEADS, 16, 16), dtype=np.float16)
         for h in range(HEADS):
             kv = h // (HEADS // KV_HEADS)
@@ -397,14 +387,16 @@ def main():
         xd = np.zeros((16, HIDDEN), dtype=np.float16)
         xd[0] = h16(rng.standard_normal(HIDDEN))
         cosQd, sinQd, cosKd, sinKd, maskd = gen_decode(a.seed + pos, pos, cacheK, cacheV, xd)
-        vals = [xd, w["gamma_s"], w["c_eps"], w["Wq"], w["Wqs"], w["Wk"], w["Wks"],
-                w["Wv"], w["Wo"], cosQd, sinQd, cosKd, sinKd, maskd, cacheK, cacheV]
-        paths = write_inputs(step, vals, SHAPES_DECODE)
+        vals = [
+            xd, w["gamma_s"], w["c_eps"], w["c_scale"], w["Wq"], w["Wk"], w["Wv"], w["Wo"],
+            w["bq"], w["bk"], w["bv"], cosQd, sinQd, cosKd, sinKd, maskd, cacheK, cacheV,
+        ]
+        paths = write_inputs(step, vals)
         addrs = arg_addrs(SHAPES_DECODE)
         ck_path = os.path.join(WORK, f"{step}_cacheK.raw")
         cv_path = os.path.join(WORK, f"{step}_cacheV.raw")
-        dumps = [(addrs[14], 2 * 16 * HEAD_DIM * 2, ck_path),
-                 (addrs[15], 2 * 16 * HEAD_DIM * 2, cv_path)]
+        dumps = [(addrs[CACHE_K_IDX], 2 * 16 * HEAD_DIM * 2, ck_path),
+                 (addrs[CACHE_V_IDX], 2 * 16 * HEAD_DIM * 2, cv_path)]
         y_path = os.path.join(WORK, f"{step}_Y.raw")
         cycle, hz_ok = run_kernel(os.path.join(E2E, f"layer_attn_{step}.mlir"),
                                   os.path.join(WORK, f"{step}.easm"), paths, dumps,
@@ -413,18 +405,13 @@ def main():
         kc = np.fromfile(ck_path, dtype=np.float16).reshape(KV_HEADS, 16, HEAD_DIM)
         vc = np.fromfile(cv_path, dtype=np.float16).reshape(KV_HEADS, 16, HEAD_DIM)
 
-        # reference：kernel 用 xn 的第 0 行算 K/Ks/V（只写 cache 第 pos 行），Q 用全部 16 行
         xn = rms_norm(xd, w["gamma_s"], w["c_eps"])
-        Q = np.stack([cap(xn, w["Wq"][h]) for h in range(HEADS)])
-        Qs = np.stack([cap(xn, w["Wqs"][h]) for h in range(HEADS)])
+        Q = np.stack([f16(cap(xn, w["Wq"][h]).astype(np.float32) + w["bq"][h].astype(np.float32)) for h in range(HEADS)])
         xrow = xn[0:1]
-        K = np.stack([cap(xrow, w["Wk"][k]) for k in range(KV_HEADS)])
-        Ks = np.stack([cap(xrow, w["Wks"][k]) for k in range(KV_HEADS)])
-        V = np.stack([cap(xrow, w["Wv"][k]) for k in range(KV_HEADS)])
-        QRr = f16(f16(Q.astype(np.float32) * cosQd.astype(np.float32)) +
-                  f16(Qs.astype(np.float32) * sinQd.astype(np.float32)))
-        KRr = f16(f16(K.astype(np.float32) * cosKd.astype(np.float32)) +
-                  f16(Ks.astype(np.float32) * sinKd.astype(np.float32)))
+        K = np.stack([f16(cap(xrow, w["Wk"][k]).astype(np.float32) + w["bk"][k].astype(np.float32)) for k in range(KV_HEADS)])
+        V = np.stack([f16(cap(xrow, w["Wv"][k]).astype(np.float32) + w["bv"][k].astype(np.float32)) for k in range(KV_HEADS)])
+        QRr = apply_rope_split_fp16(Q, cosQd, sinQd)
+        KRr = apply_rope_split_fp16(K, cosKd, sinKd)
         refK = cacheK.copy()
         refV = cacheV.copy()
         refK[:, pos] = KRr[:, 0]
