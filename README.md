@@ -12,20 +12,19 @@ the backend.
 ## status
 
 - **H1 (done)** — ISA v0.1 + C++ simulator (`cmodel` + serial cycle model). Hand-written 128×128
-  K-tiled matmul checked against PyTorch (`total = 11536` cycles baseline).
+  K-tiled matmul checked against PyTorch.
 - **H2 (done)** — `Eclipse` MLIR dialect and full lowering pipeline (`eclipse-opt` → `.easm` →
   `eclipse-run`), lit tests, hazard checker, e2e accuracy suite, and CI.
 - **H3 (done)** — Qwen2.5-0.5B operator audit + ISA v0.2 (`SUB/MUL/DIV`, broadcast read modes,
   `EXP/RSQRT/SILU`, `REDUCE/ARGMAX`, `MATMUL transA/transB`, 2 GB DDR). K/N-tiled matmul, argmax,
   and single/multi-head GQA attention all pass against PyTorch. Initial RTL modules (`rtl/pip/`,
   `rtl/bank/`, `rtl/dma/`) verified bank-conflict and DMA-burst behavior.
-- **Stage 1 / Full Qwen2.5-0.5B (done)** — Removed `Wqs/Wks` double projection in favor of
-  split-half RoPE (`Q1/Q2`), added QKV bias, fused Attention + MLP into single-layer `.easm`
-  (`check-layer-fused`), added pure-stdlib `tools/convert_weights.py` (`weights.bin` 942.66 MiB,
-  verified `tie_word_embeddings=true`), unified the static DDR layout (`CMD 16MB / WEIGHT 960MB /
-  KV 48MB / ACT 1GB`, 4 KB alignment) across compiler, simulator, and tests, and ran full 24-layer
-  Qwen2.5-0.5B (`prefill=128 + decode=16`, **17/17** top-1 match vs. PyTorch,
-  `docs/notes/cycle-report-qwen-full.md`).
+- **Stage 1: Qwen2.5-0.5B full 24-layer end-to-end (done, v0.2)** — `tools/convert_weights.py`
+  (verified `tie_word_embeddings=true`, 942.66 MiB `weights.bin`, QKV bias, split-half RoPE without
+  `Wqs/Wks`), `RMS_SCALE=1/16` stabilizing fp16 massive activations, fused single layer
+  (`tools/layer_fused_check.py`), 4-partition static DDR layout (`tools/plan_ddr_layout.py` +
+  `eclipse_isa.h`), and full 24-layer `prefill=128 + decode=16` run
+  (`docs/notes/cycle-report-qwen-full.md`). Archived at `git tag v0.2-qwen-e2e`.
 - Full plan and next steps: [roadmap](docs/plans/roadmap.md), [ISA spec](docs/spec/isa.md),
   [hardware spec](docs/spec/hardware.md).
 
@@ -40,7 +39,7 @@ Requires a self-built LLVM/MLIR (see `scripts/env.sh` for the pinned paths and c
 binaries land in `build/bin/`:
 
 - `eclipse-opt` — the MLIR compiler driver
-- `eclipse-run` — `.easm` loader and simulator runner (`eclipse-run-o3` built with `-O3` for full-model runs)
+- `eclipse-run` — `.easm` loader and simulator runner
 
 ## quick start
 
@@ -70,6 +69,7 @@ source scripts/env.sh
 Eclipse-test
 # plus single-layer Qwen checks:
 ninja -C build check-layer
+python3 tools/layer_fused_check.py
 ```
 
 Main test targets:
@@ -77,50 +77,53 @@ Main test targets:
 - `check-eclipse` — 30 lit tests for the dialect and compiler passes
 - `check-golden` — checks compiler output against golden references (`matmul`, `argmax`, `attention`)
 - `check-accuracy` — 34 end-to-end numerical checks against PyTorch / fp64 references
-- `check-layer` / `check-layer-fused` — Qwen2.5-0.5B single decoder layer (split 2-kernel and fused single `.easm`, prefill + decode with KV cache checks)
+- `check-layer` — Qwen2.5-0.5B single decoder layer (prefill + decode with KV cache checks)
 
 Accuracy uses cosine similarity (`>= 0.999`) and normalized max relative error (`< 1e-2`) for
 matmul, elementwise, and layer cases. `ACT` cases compare against fp64 rounded to fp16 (`<= 1 ulp`,
 exact inf/NaN match). Inputs use fixed seeds for reproducibility.
 
-## ISA v0.2 overview
+## memory map (4 static DDR partitions)
 
-- fp16 compute data type (u32 indices for `ARGMAX`), fixed 8-byte instruction
-  (`opcode: u32` + `desc_ptr: u32`) with descriptors in the DDR command queue region.
-- Memory model: 512 KB on-chip SRAM at `0x10000000`; 2 GB DDR at `0x40000000` (`CMD 16MB /
-  WEIGHT 960MB / KV 48MB / ACT 1GB`, 4 KB alignment); 16-byte DMA alignment.
-- Instructions: `DMA_LOAD` / `DMA_STORE` (strided 2-D tile), `MATMUL` (`transA/transB`, fp32
-  in-block accumulation, `accumulate` flag), `ELEMENTWISE_{ADD,SUB,MUL,DIV}` (row/col/block
-  broadcast), `ACT` (`RELU/EXP/RSQRT/SILU`), `REDUCE` (`MAX/SUM/SQUARE_SUM/ARGMAX`), `SYNC`.
-- Full spec: [docs/spec/isa.md](docs/spec/isa.md).
+From `runtime/include/eclipse_isa.h` (2 GiB DDR, 4 KiB alignment):
+
+- `CMD` — `0x4000_0000 - 0x40FF_FFFF` (16 MiB)
+- `WEIGHT` — `0x4100_0000 - 0x7CFF_FFFF` (960 MiB)
+- `KV` — `0x7D00_0000 - 0x7FFF_FFFF` (48 MiB)
+- `ACT` — `0x8000_0000 - 0xBFFF_FFFF` (1 GiB)
+
+On-chip scratchpad (v0.3): `UB` 512 KB (`0x1000_0000`), `L0A` 64 KB (`0x1008_0000`), `L0B` 64 KB
+(`0x1009_0000`), `L0C` 64 KB (`0x100A_0000`, fp32).
 
 ## layout
 
 ```
 compiler/    MLIR dialect + passes (convert, elide-copies, allocate, to-easm)
-runtime/     C++ simulator (cmodel + cycle model) + ISA headers
+runtime/     C++ simulator (cmodel + timing model) + ISA headers
 rtl/         SystemVerilog RTL modules and Verilator testbenches
 tests/       lit tests, golden references, e2e MLIR cases
-tools/       eclipse-run, accuracy/layer checks, hazard checker, cycle report
+tools/       eclipse-run, weight converter, DDR layout, checks, hazard checker, cycle report
 scripts/     environment setup, LUT experiments, CI script
 docs/        specs, plans, reports, notes
 ```
 
-## roadmap
+## roadmap (clean-break v0.3)
 
-1. **Finish Qwen2.5-0.5B end-to-end (done)** — single-layer fusion, safetensors weight converter,
-   static DDR layout, full 24-layer prefill 128 + decode 16 verified against PyTorch (`17/17`).
-2. **ISA v0.3 & architecture-level simulator (`--mode=arch`)** — UB + `L0A`/`L0B`/`L0C` 16×16
-   fractal buffer hierarchy, `MTE`/`Fixpipe` (packing/transpose + fp16/fp32 writeback), `VU`
-   fp16/fp32 mixed precision + `CAST` (64-entry LUT `EXP`/`RSQRT`/`RCP`), byte-addressed DMA with
-   `dtype` support, `base[0..7]` relocation registers, 16 MB command region, unified
-   `SET_EVENT`/`WAIT_EVENT` sync, and discrete-event 4-queue concurrency + bank-conflict modeling.
-3. **Full SystemVerilog RTL** — build and co-simulate all subsystems (FP units, banked UB/L0
-   buffers, `Sequencer` + DMA, 16×16 `Cube`, `VU`/SFU/reduce/`CAST`, top-level with perf counters)
-   through a full Qwen2.5-0.5B single layer.
-4. **Hardware-aware compiler optimizations** — L0 fractal buffer lowering, mixed-precision
-   normalization/softmax, compiler-decomposed `SILU`, double-buffered async scheduling,
-   base-register decode reuse, and full-model Prefill vs. Decode roofline analysis.
+v0.2 is archived at `git tag v0.2-qwen-e2e`; v0.3 drops backward-compatibility paths in favor of
+a clean single-path design.
+
+1. **ISA v0.3, clean simulator & basic compiler migration** — fixed 32-byte instruction packets
+   (no `descPtr`), pure `UB → MTE → L0A/L0B → Cube → L0C → Fixpipe → UB` path with 16×16 fractal
+   layout, byte-addressed DMA with `dtype`, `VU` fp16/fp32 + `CAST` (3-primitive 64-entry LUT SFU:
+   `EXP`/`RSQRT`/`RCP`; compiler-decomposed `SILU`), `base[0..7]` relocation registers, unified
+   `SET_EVENT`/`WAIT_EVENT` sync, discrete-event timing model (`--no-overlap` for serial baseline),
+   and basic compiler migration passing all tests.
+2. **Single-path SystemVerilog RTL** — build and co-simulate all subsystems (FP units, banked UB/L0
+   buffers, 32-byte `Sequencer` + DMA, L0-only 16×16 `Cube`, `VU`/SFU/reduce/`CAST`, top-level with
+   perf counters) directly against the migrated v0.3 e2e suite and Qwen2.5-0.5B single layer.
+3. **Hardware-aware compiler optimizations** — deeper on-chip fusion & fp32 normalization/softmax,
+   double-buffered async scheduling, base-register decode reuse, and full 24-layer Prefill vs.
+   Decode roofline comparison.
 
 (Optional later: AMD RDNA4 HIP GEMM + roofline comparison, int8 quantization.)
 

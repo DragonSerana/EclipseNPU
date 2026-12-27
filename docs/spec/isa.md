@@ -304,9 +304,9 @@
     0x40000060: SYNC      // 保证DMA_STORE完毕
 
 ## cycle模型
-    当前 cycle 模型只包含 DMA 突发、MAC 吞吐、SIMD 吞吐；bank 冲突、多端口并行、惩罚周期等微架构细节留到后续性能模型
-        （物理硬件的 Bank 冲突、端口预算、DDR 延迟、四队列并发与 VU 真实宽度见 docs/spec/hardware.md，
-         CModel 通过 `--mode=arch` 实现，旧模型保留为 `--mode=serial` 以复现 H1 11536 基线。）
+    以下为 v0.2 历史串行公式（归档于 git tag v0.2-qwen-e2e）。
+    v0.3 采用干净重写、无兼容分支的事件驱动架构时序模型（含 Bank 冲突、DDR 延迟、四队列并发、
+    16×16 Cube 排空与 VU 真实宽度，提供 --no-overlap 开关作串行对照），详见 docs/spec/hardware.md。
     ELEMENTWISE_* 与 REDUCE 的元素级部分走 SIMD（ALU）引擎，= ceil(rows*cols / ELEM_PER_CYCLE)；
     REDUCE 每一行是独立的归约，最后一拍的尾巴不能和下一行拼（EWISE 没有行边界，可以跨行打包）：
     = rows * ceil(cols / ELEM_PER_CYCLE) + rows * LOG2(ELEM_PER_CYCLE)
@@ -349,18 +349,19 @@
   ARGMAX×MAJOR 的组合语义 + verifier + 测试；换来的吞吐跟绕法 2 打平（896 vs 889），
   真正买到的是指令数 1 vs R-1 和 SRAM 流量 115KB vs 683KB。等有驱动算子再加。
 
-## v0.3 扩展方向（与 docs/spec/hardware.md 对齐）
+## v0.3 升级方向（干净切换，不背 v0.2 兼容）
 
-> v0.2 指令编码与语义保持冻结不变。以下扩展在 v0.3 增量引入，不破坏现有 `.easm` 与测试基线。
-> 状态：以下为扩展方向，opcode 编号与 descriptor 字段偏移在 `docs/plans/roadmap.md` 阶段 2 正式冻结。
+> v0.2 已完成 Qwen2.5-0.5B 24 层端到端并归档于 `git tag v0.2-qwen-e2e`。
+> v0.3 不保留 v0.2 兼容分支，具体 32B 定长指令二进制编码与字段偏移在阶段 2 开头冻结。
 
-1. **片上专用缓存扩展与 16×16 分形排布**：保留 UB（`0x1000_0000`，512KB，行主序 `ND`）不变；新增 `L0A`（`0x1008_0000`，64KB，16×16 块内列连续）、`L0B`（`0x1009_0000`，64KB，16×16 块内行连续）、`L0C / ACC`（`0x100A_0000`，64KB，fp32），片上总容量 704KB。`MATMUL` 按操作数地址自动区分 UB 兼容模式与 L0A/L0B/L0C 原生 fp32 累加模式。DDR 统一采用 `eclipse_isa.h` 的静态分区：`CMD=0x4000_0000 (16MB)`、`WEIGHT=0x4100_0000 (960MB)`、`KV=0x7D00_0000 (48MB)`、`ACT=0x8000_0000 (1GB)`（4KB 对齐，存量 golden 与测试已全部迁移）。
-2. **片上搬运与写回指令（MTE / Fixpipe）**：
+1. **定长 32 字节指令包**：取消 `8B (opcode, descPtr)` 二次跳读描述符，所有指令统一编码为 32B 定长包（刚好等于 DDR 总线 1 拍宽度，256B I-Buffer 可存 8 条完整指令）；`.easm` 去掉 `desc=0x...` 字段。
+2. **纯净 `UB / L0` 单通路与 16×16 分形排布**：`UB`（`0x1000_0000`，512KB，行主序 `ND`）只接 `DMA / MTE / VU`；`Cube` 只接 `L0A`（`0x1008_0000`，64KB，16×16 块内列连续）、`L0B`（`0x1009_0000`，64KB，16×16 块内行连续）、`L0C / ACC`（`0x100A_0000`，64KB，fp32），取消旧 `UB` 直连 `Cube` 兼容模式。DDR 沿用 `eclipse_isa.h` 的 4 分区：`CMD=0x4000_0000 (16MB)`、`WEIGHT=0x4100_0000 (960MB)`、`KV=0x7D00_0000 (48MB)`、`ACT=0x8000_0000 (1GB)`（4KB 对齐）。
+3. **片上搬运与写回指令（MTE / Fixpipe）**：
    - `MTE_LOAD`：`UB → L0A/L0B` 2D 搬运，随路完成 `ND → 16×16 分形块` 重排，并支持 `transpose_16x16` 标志位。
    - `FIXPIPE_STORE`：`L0C(fp32) → UB`，支持输出 `fp16`（RNE 舍入，可选融合 bias/ReLU）或原样输出 `fp32`。
-3. **事件同步（统一取代 `DMA_LOAD_ASYNC / WAIT`）**：所有后端队列（`DMA_Q / MTE_Q / CUBE_Q / VEC_Q`）默认异步执行；新增 8 个硬件事件槽 `e0..e7`，引入 `SET_EVENT(engine, id)` 与 `WAIT_EVENT(engine, id)` 支持引擎间双缓冲并发；`SYNC` 保留作全机屏障。
-4. **基址偏移寄存器（取代硬件分支循环）**：新增 8 个 32 位只读基址寄存器 `base[0..7]`（`base[0]=0`，由 Host 每步 Decode 前写入新偏移），DMA / MTE 描述符携带 `baseRegId`，前端发射入队列时当拍计算 `addr + base[baseRegId]` 并锁存，使单份 Qwen Decode 指令流可跨 `pos` 复用，不做硬件循环跳转。
-5. **按字节 DMA、混合精度与原语精简**：
-   - DMA 宽度改为 `rowBytes`（按字节，兼容旧 `.easm` 的 `cols`）；描述符统一预留 2-bit `dtype`（`0=fp16, 1=bf16, 2=fp32, 3=int8`），且硬件结构体一律禁用 `bool`（标志位收口到 `uint32_t flags`）。
-   - `VU`（EWISE / SFU / REDUCE）支持 `fp16` 与 `fp32` 输入输出，并新增轻量 `CAST`（`fp16 ↔ fp32`）以解决 Qwen 巨激活溢出；`EWISE` 增加标量立即数模式省掉常量小 DMA。
-   - SFU 硬件原语收敛为 `EXP / RSQRT / RCP`（64 项分段线性 LUT），v0.3 的 `SILU` 由编译器用 `VU` 原语在 `UB` 内拼接（v0.2 的 `ACT{SILU}` 仅在兼容模式保留）。
+4. **事件同步（统一取代 `DMA_LOAD_ASYNC / WAIT`）**：所有后端队列（`DMA_Q / MTE_Q / CUBE_Q / VEC_Q`）默认异步执行；新增 8 个硬件事件槽 `e0..e7`，引入 `SET_EVENT(engine, id)` 与 `WAIT_EVENT(engine, id)` 支持引擎间双缓冲并发；`SYNC` 保留作全机屏障。
+5. **基址偏移寄存器（取代硬件分支循环）**：新增 8 个 32 位只读基址寄存器 `base[0..7]`（`base[0]=0`，由 Host 每步 Decode 前写入新偏移），DMA / MTE 指令携带 `baseRegId`，前端发射入队列时当拍计算 `addr + base[baseRegId]` 并锁存，不做硬件循环跳转。
+6. **按字节 DMA、混合精度与原语精简**：
+   - DMA 宽度改为纯按字节 `rowBytes`（移除旧 `cols` 与 `ARGMAX` 的 `cols=2*count` 绕路）；所有指令结构体禁用 `bool`（标志位收口到 `uint32_t flags`），统一预留 2-bit `dtype`（`0=fp16, 1=bf16, 2=fp32, 3=int8`）。
+   - `Cube` 保持 `fp16`（阶段 1 实测 `RMS_SCALE=1/16` 可稳住真实 Qwen 权重）；`VU`（EWISE / SFU / REDUCE）支持 `fp16` 与 `fp32` 输入输出，并新增轻量 `CAST`（`fp16 ↔ fp32`）；`EWISE` 增加标量立即数模式省掉常量小 DMA。
+   - SFU 硬件原语收敛为 `EXP / RSQRT / RCP`（64 项分段线性 LUT，RSQRT/RCP 补 1 次牛顿），`SILU` 由编译器用 `VU` 原语在 `UB` 内拼接（不保留硬件/模拟 `ACT{SILU}` 指令）。
