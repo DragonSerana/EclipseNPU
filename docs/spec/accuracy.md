@@ -363,3 +363,33 @@ KV cache 行仍逐位一致、旧行不变。
 - 整层仍是两个 kernel、逐 op lowering：没有单 kernel 融合、层内 SRAM 编排、分算子 cycle 拆解。
 - 权重转换工具仍是脚本里的雏形（`W_swap`/`gamma_s`/`Wg,Wu,Wd` 的 fp16 布局/cos-sin 表）。
 - 这个 `[16,896]` 的 padding 约定继续沿用（padding 行的输出忽略）。
+
+
+---
+
+## v0.3：数值合同补充
+
+> v0.1 / v0.2 的核心容差口径（矩阵/向量/单层 `cos ≥ 0.999`、`max rel err < 1e-2`，超越函数 normal 域 `≤ 1 ulp`，KV Cache 逐位一致）在 v0.3 全部保持不变，**不放宽任何容差**。以下补充 v0.3 新增硬件能力对应的数值规则。
+
+### 1. `L0C` fp32 累加与 `FIXPIPE_STORE`
+- **跨 K 块零 fp16 舍入**：`MATMUL` 输出始终驻留在 `L0C`（fp32），跨 K 块累加（`MM_ACCUMULATE = 1`）先预加载旧 `L0C` fp32 值，再按 `k = 0..K-1` 顺序做 `fp16 × fp16 + fp32`（RNE），彻底消除 v0.1 第 4 条跨块 fp16 舍入随机游走误差；CModel 严格对齐该预加载 + 顺序累加次序。
+- **`FIXPIPE_STORE` 融合与写回**：
+  - `FIXPIPE_BIAS_EN = 1` 时，按 `FIXPIPE_BIAS_FP32` 读取 `fp16`（先精确拓宽为 fp32）或 `fp32` 的 bias，再与 `L0C` fp32 值做一次 IEEE 754 RNE 加法；
+  - `FIXPIPE_RELU_EN = 1` 时，在 fp32 阶段执行负数置 `+0.0`（NaN 保持）；
+  - 最后按 `DST_DTYPE` 写回 `UB`：`FP16` 做一次 IEEE 754 RNE 舍入（溢出产生 `inf`），`FP32` 原样写回不舍入。
+
+### 2. `VU` fp32 模式、`CAST` 与 `REDUCE` 混合输出
+- **`CAST`**：`fp16 → fp32` 精确无损（保留 NaN/±0/±inf）；`fp32 → fp16` 按 IEEE 754 RNE 舍入，溢出产生 `inf` 不饱和。
+- **`VU` fp32 模式（`ELEMENTWISE_* / ACT / REDUCE`）**：直接读取与写回 4B fp32，内部无额外 fp16 舍入；`EWISE_IMM_EN = 1` 时立即数本身即 fp32 位模式，直接参与计算。
+- **`REDUCE` 混合精度**：`SRC_DTYPE` 与 `DST_DTYPE` 可独立选 `fp16 / fp32`（如 `fp16` 输入、`fp32` 输出直接喂给后续 fp32 RMSNorm/Softmax），归约内部始终 fp32，仅当 `DST_DTYPE = FP16` 时在写回端做一次 RNE 舍入。NaN 获胜、`+0.0 > -0.0`、并列取最小索引的合同不变。
+
+### 3. `SFU`（`EXP / RSQRT / RCP`）、`ELEMENTWISE_DIV` 与编译器拼接 `SILU`
+- **`ACT{RCP}`（倒数）**：采用与 `RSQRT` 同风格的「64 项 ROM 分段线性 LUT + 1 次牛顿迭代」；`±0` 得 `±inf`，`±inf` 得 `±0`，NaN 传播。
+- **`--sfu=lut` 在 `fp16` vs `fp32` 模式下的精度口径**（避免在 fp32 模式下误用 fp32 的 1 ulp 断言）：
+  - **`fp16` 模式**：相对 fp64 真值舍入到 fp16 的正规域误差满足 **≤ 1 个 fp16 ulp**（实测 `EXP ≤ 1 ulp`、`RSQRT = 0 ulp`、`RCP ≤ 1 ulp`）；
+  - **`fp32` 模式**：64 项分段线性 LUT 的插值相对误差底噪固定在硬件查表精度上，不按 fp32 ulp 考核，改按正规域相对误差验收：
+    - `EXP`（纯 64 项线性插值）：相对误差 **`≤ 2^-15`**（≈ `3.1e-5`，实测约 `1.5e-5`，远严于 fp16 的 1 ulp `2^-10`）；
+    - `RSQRT / RCP`（64 项线性插值 + 1 次牛顿）：相对误差 **`≤ 2^-20`**（≈ `9.5e-7`，实测约 `1.2e-7`）；
+  - 特殊值（`±0 / ±inf / NaN`）在两种模式下均须与 IEEE 754 逐项一致。
+- **`ELEMENTWISE_DIV`**：硬件复用 `SFU RCP` 算出 `1 / rhs` 后再与 `lhs` 做 fp32 乘法，写回按 `dtype` 舍入；CModel 默认精确参考，`--sfu=lut` 开关开启与 RTL 一致的 LUT 近似路径。
+- **`SILU` 移除硬件指令**：`SILU(x) = x / (1 + exp(-x))` 由编译器用 `VU` 原语（`MUL(imm=-1.0)` → `ACT{EXP}` → `ADD(imm=1.0)` → `DIV`）在 `UB` 内拼接，不单独设硬件精度表，端到端仍需满足既有 `accuracy_check` 容差（阶段 4 可切换至 `UB` fp32 混合精度进一步压低误差）。

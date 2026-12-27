@@ -10,57 +10,58 @@
 
 核心思路：前端 `Scalar Frontend / Sequencer` 顺序取 32B 定长指令并叠加基址偏移，后端分 **DMA、MTE / Fixpipe、TU / Cube、VU** 四个执行引擎异步并行；片上用软件显式管理的 Scratchpad（`UB + L0A/L0B/L0C`），不做硬件 Cache。`UB` 只接 `DMA / MTE / VU`，`Cube` 只接 `L0A / L0B / L0C`。
 
-```text
-                      Host（把 32B 指令流、权重写进 DDR，并配置 base[0..7]）
-                                         │
-                                         ▼
-                  ┌─────────────────────────────────────────────┐
-                  │               DDR 行为模型                  │
-                  │   2GB，16B 突发，32B/拍 半双工共享总线       │
-                  │   读延迟 40 拍 / 写延迟 20 拍，最多 16 个在飞│
-                  └─────────┬─────────────────────────┬─────────┘
-                            │ 顺序取指（32B/拍，256B I-Buf）│ 数据（32B/拍）
-                            ▼                         ▼
-            ┌───────────────────────────┐     ┌──────────────┐
-            │ Scalar Frontend/Sequencer │     │   DMA 引擎   │
-            │ 8×32b 基址寄存器 base[0..7]│     │  2D Stride   │
-            │ 解码 + 地址叠加锁存（无分支）│     │  按字节搬运  │
-            │ 事件同步 e0..e7 / SYNC    │     └──────┬───────┘
-            └───┬──────┬──────┬──────┬──┘            │ 32B/拍
-          DMA_Q │MTE_Q │CUBE_Q│ VEC_Q│               ▼
-                │      │      │      │   ┌───────────────────────────────┐
-                │      │      │      │   │  UB (Unified Buffer, 512 KB)  │
-                │      │      │      │   │  32 Bank × 16KB，4B/Bank，1RW │
-                │      │      │      │   │  3 端口固定优先级: DMA>MTE>VU │
-                │      │      │      │   └──┬───────────┬─────────────┬──┘
-                │      │      │      │      │           │             │
-                │      │      │      │      │ 64B/拍    │ 读 64B/拍    │ 写 32B/拍
-                │      │      │      │      ▼           ▼             ▲
-                │      ▼      │      │ ┌──────────┐  ┌────────────────┴──────────┐
-                │  ┌──────────┴──┐   │ │MTE/Fixp  │  │  VU (Vector / SFU / Red)  │
-                │  │  ND→16×16   │◄──┼─┤UB→L0A/B  │  │ EWISE：16 fp16 / 8 fp32/拍│
-                │  │  分形重排   │   │ │L0C→UB    │  │ SFU：  8 fp16 / 4 fp32/拍 │
-                │  │ fp32→fp16/32│   │ └────┬─────┘  │ REDUCE：16→1 fp32 树      │
-                │  └──────┬──────┘   │      │        │ 内置 256B 广播缓存 + CAST │
-                │         │          │      │        └───────────────────────────┘
-                │         ▼          │      ▼
-                │  ┌─────────────┐ ┌──────────────┐
-                │  │ L0A (64KB)  │ │ L0B (64KB)   │
-                │  │16×16 列连续 │ │16×16 行连续  │
-                │  │32B/拍 无冲突│ │32B/拍 无冲突 │
-                │  └──────┬──────┘ └──────┬───────┘
-                │         └───────┬───────┘
-                │                 ▼
-                │  ┌──────────────────────────────┐
-                │  │   TU / Cube（16×16 OS）       │
-                │  │   256 次 fp16 MAC/拍 (fp32加) │
-                │  └──────────────┬───────────────┘
-                │                 │ 64B/拍（fp32）
-                │                 ▼
-                │  ┌──────────────────────────────┐
-                │  │  L0C / ACC（64KB，fp32 累加） │
-                │  │  16,384 个 fp32（可放 128²）  │
-                │  └──────────────────────────────┘
+```mermaid
+flowchart TD
+    HOST["Host<br/>写 32B 指令流与权重到 DDR，配置 base[0..7]"]
+    DDR["DDR 行为模型 (2 GiB)<br/>16B 突发 · 32B/拍 半双工共享总线<br/>读延迟 40 拍 / 写延迟 20 拍 · 最多 16 个在飞"]
+
+    HOST --> DDR
+
+    subgraph CHIP["EclipseNPU v0.3 芯片内部"]
+        direction TB
+
+        subgraph CTRL["控制面（顺序取指 · 无分支）"]
+            FE["Scalar Frontend / Sequencer<br/>256B I-Buffer (8 条 32B 指令)<br/>8×32b 只读基址寄存器 base[0..7]<br/>发射拍地址锁存 · 事件槽 e0..e7 / SYNC"]
+        end
+
+        subgraph DATA["数据面（片上 Scratchpad 总计 704 KB）"]
+            direction TB
+            DMA["DMA 引擎<br/>2D Stride 按字节搬运<br/>(支持 DDR→L0A/L0B 预排权重直载)"]
+            UB["UB (Unified Buffer, 512 KB)<br/>32 Bank × 16KB · 4B/Bank · 1RW<br/>3 端口固定优先级: DMA ＞ MTE ＞ VU"]
+
+            subgraph MAT["矩阵通路 (UB → MTE → L0 → Cube → L0C → Fixpipe → UB)"]
+                direction TB
+                MTE["MTE / Fixpipe (64B/拍)<br/>MTE_LOAD: ND → 16×16 分形/转置<br/>FIXPIPE_STORE: L0C → UB (fp16/fp32, Bias/ReLU)"]
+                L0A["L0A (64 KB)<br/>16 Bank × 2B · 1R1W<br/>16×16 块内列连续 (0 冲突)"]
+                L0B["L0B (64 KB)<br/>16 Bank × 2B · 1R1W<br/>16×16 块内行连续 (0 冲突)"]
+                CUBE["TU / Cube (16×16 OS)<br/>256 PE · 256 fp16 MAC/拍<br/>512 FLOPs/拍 (fp32 累加)"]
+                L0C["L0C / ACC (64 KB, fp32)<br/>16 Bank × 4B · 1R1W<br/>16,384 个 fp32 (可放 128²)"]
+
+                MTE -->|"ND→分形/转置"| L0A
+                MTE -->|"ND→分形/转置"| L0B
+                L0A -->|"32B/拍"| CUBE
+                L0B -->|"32B/拍"| CUBE
+                CUBE -->|"64B/拍 (fp32)"| L0C
+                L0C -->|"64B/拍 (fp32)"| MTE
+            end
+
+            VU["VU (Vector / SFU / Reduce / Cast)<br/>EWISE: 16 fp16 / 8 fp32 每拍<br/>SFU (EXP/RSQRT/RCP): 8 / 4 每拍<br/>REDUCE: 16→1 fp32 树 · CAST · 256B 广播缓存"]
+
+            DMA <-->|"32B/拍"| UB
+            UB <-->|"64B/拍"| MTE
+            UB -->|"读 64B/拍"| VU
+            VU -->|"写 32B/拍"| UB
+        end
+
+        FE -.->|"DMA_Q (深4)"| DMA
+        FE -.->|"MTE_Q (深4)"| MTE
+        FE -.->|"CUBE_Q (深4)"| CUBE
+        FE -.->|"VEC_Q (深4)"| VU
+    end
+
+    HOST -.->|"配置 base[0..7]"| FE
+    DDR -->|"顺序取指 32B/拍"| FE
+    DDR <-->|"数据 32B/拍"| DMA
 ```
 
 ### 几个关键设计取舍
@@ -105,7 +106,7 @@
 
 - **`L0A`（块内列连续）**：逻辑块 `[M, K]` 按 `16×16` 切块，存储序为 `[M/16, K/16, K0=16, M0=16]`。每拍 `Cube` 读同一列 `A[m0..m0+15, k]` 是物理连续 32B，横跨 Bank 0~15，0 冲突。
 - **`L0B`（块内行连续）**：逻辑块 `[K, N]` 按 `16×16` 切块，存储序为 `[K/16, N/16, K0=16, N0=16]`。每拍 `Cube` 读同一行 `B[k, n0..n0+15]` 是物理连续 32B，横跨 Bank 0~15，0 冲突。
-- **排布转换归属**：从 `UB` 进 `L0A/L0B` 时由 `MTE_LOAD` 随路重排（`transB=1` 时顺带转置）；若 `DMA` 直接从 DDR 加载权重进 `L0B`，由 `convert_weights.py` 提前按 `N16` 分块排好。
+- **排布转换归属**：从 `UB` 进 `L0A/L0B` 时由 `MTE_LOAD` 随路重排（`MTE_TRANSPOSE_16X16 = 1` 时顺带完成 16×16 转置）；若 `DMA` 直接从 DDR 加载权重进 `L0B`，由 `convert_weights.py` 提前按 `16×16` 分形排好。
 
 ---
 
@@ -113,8 +114,8 @@
 
 ### 3.1 Scalar Frontend / Sequencer
 
-- **定长 32B 取指与解码**：从 `DDR_CMD_BASE`（`0x4000_0000`）顺序读取定长 32 字节指令包（1 拍刚好读 1 条，无二次指针跳读）；内置 256B I-Buffer（容 8 条完整指令）隐藏 DDR 读延迟，无分支跳转，无流水冲刷。
-- **基址偏移寄存器**：8 个 32 位只读基址寄存器 `base[0..7]`（`base[0]` 恒为 0）。Host 在启动每步 Decode 前更新对应偏移（如 KV Cache 行偏移、RoPE 位置偏移）。DMA / MTE 指令携带 3-bit `baseRegId`，前端**在发射进后端队列那一拍**算完 `addr + base[baseRegId]` 并锁存，后端直接拿最终地址执行。
+- **定长 32B 取指与解码**：从 `DDR_CMD_BASE`（`0x4000_0000`）顺序读取定长 32 字节指令包（1 拍刚好读 1 条，无二次指针跳读）；内置 256B I-Buffer（容 8 条完整指令）隐藏 DDR 读延迟，无分支跳转，无流水冲刷。支持 `NOP`（`0x00`）与 `HALT`（`0x04`，与 `cmd_count` 任一触发停机）。
+- **基址偏移寄存器**：8 个 32 位只读基址寄存器 `base[0..7]`（`base[0]` 恒为 0）。Host 在启动每步 Decode 前更新对应偏移（如 KV Cache 行偏移、RoPE 位置偏移）。`DMA_LOAD / DMA_STORE / MTE_LOAD / FIXPIPE_STORE` 携带 3-bit `baseRegId`（`flags[6:4]`），前端**在发射进后端队列那一拍**算完 `addr + base[baseRegId]` 并锁存，后端直接拿最终地址执行。
 - **四条发射队列**：`DMA_Q`、`MTE_Q`、`CUBE_Q`、`VEC_Q`，每条深度 4。同队列内按序执行，不同队列间默认异步并发。
 - **同步机制**：
   - 8 个事件槽 `e0..e7`：`SET_EVENT(engine, id)` 插在对应引擎队尾，等前面指令全做完置 1；`WAIT_EVENT(engine, id)` 阻塞等待方队列直到置 1 并清零，不影响其他队列。
@@ -135,18 +136,20 @@
 
 - **带宽**：纯片上 `64 B/拍`（32 个 fp16 或 16 个 fp32），不占 DDR 带宽。
 - **两条操作**：
-  - `MTE_LOAD`（`UB → L0A / L0B`）：2D 切片搬运，把 `UB` 中的行主序 `ND` 重排为 `L0A / L0B` 的 `16×16` 分形格式，并支持随路 **16×16 块转置**（消除 `Q@K^T` 列读冲突）。
-  - `FIXPIPE_STORE`（`L0C fp32 → UB`）：支持 `dst_dtype=fp16`（IEEE 754 RNE 舍入写回，可选融合 bias / ReLU）或 `dst_dtype=fp32`（原样写出，直接给 `VU` 做 fp32 RMSNorm / Softmax / 残差）。
+  - `MTE_LOAD`（`UB → L0A / L0B`）：2D 切片搬运，把 `UB` 中的行主序 `ND` 重排为 `L0A / L0B` 的 `16×16` 分形格式，尾块越界位置硬件自动补 `0`，并支持随路 **16×16 块转置**（`MTE_TRANSPOSE_16X16`，所有矩阵转置均在此处完成，消除 `Q@K^T` 列读冲突）。
+  - `FIXPIPE_STORE`（`L0C fp32 → UB`）：在 fp32 写回途中可选融合 **bias 加法**（`FIXPIPE_BIAS_EN`，从 `UB[biasAddr]` 预读行向量，由 `FIXPIPE_BIAS_FP32` 独立指定 `fp16/fp32`）与 **ReLU**（`FIXPIPE_RELU_EN`），随后按 `DST_DTYPE` 输出 `fp16`（IEEE 754 RNE 舍入）或 `fp32`（原样写出，直接给 `VU` 做 fp32 RMSNorm / Softmax / 残差），并屏蔽越界尾块写使能。
 
 ### 3.4 TU / Cube（16×16 Output-Stationary）
 
-- **唯一通路**：输入只读 `L0A / L0B`（16×16 分形，0 bank 冲突），累加与输出只接 `L0C`（fp32），不直接访问 `UB`。
+- **唯一通路**：输入只读 `L0A / L0B`（标准 16×16 分形，0 bank 冲突；转置统一由 `MTE_LOAD` 在入 L0 前完成，`MATMUL` 不含 `transA/transB`），累加与输出只接 `L0C`（fp32），不直接访问 `UB`。
 - **吞吐**：16×16 = 256 个 PE，每个 PE 持 1 个 fp32 累加器；每拍读 16 个 A（32B）+ 16 个 B（32B）= 64B，做 256 次 `fp16 × fp16 + fp32`。
 - **分块与单块周期**：
   - 按 `16×16` 遍历指令给定的 `(M, N, K)`，共 `ceil(M/16) × ceil(N/16)` 个输出子块。
   - 每个子块周期 = `[accumulate 预加载 16 拍 (fp32)] + K + 流水排空(6 拍) + [写回 L0C 16 拍]`，主循环 0 bank 冲突。
 - **尾块与带宽墙说明**：`M` 或 `N` 不是 16 倍数时屏蔽越界 PE 写使能，**不省拍数**。Decode 时 `M=1`，有效 PE 只有 1/16（6.25%），且瓶颈在 DDR 权重带宽；后续可在 Roofline 报告里用 Batch Decode（凑满 `M=16`）或 W8A16 量化方向分析，首版硬件不提前加量化电路。
 - **数值规则**：`fp16 × fp16` 在 fp32 内精确，`accumulate=1` 时先预加载旧 `L0C` 再按 `k = 0..K-1` 顺序做 fp32 RNE 累加（CModel 同步对齐该顺序），跨 K 块零 fp16 舍入。
+
+![TU / Cube 4×4 Output-Stationary 并行计算示意（Prefill）](../assets/cube_4x4_prefill.gif)
 
 ### 3.5 VU（Vector / SFU / Reduce / Cast）
 
@@ -161,7 +164,7 @@
 | **SFU EXP** | `EXP` | 8 / 4 元素/拍 | 8 拍 | $e^x = 2^n \cdot 2^f$，64 项 ROM 分段线性 LUT，fp16 正规域 ≤ 1 ulp，溢出出 `inf` |
 | **SFU RSQRT / RCP** | `RSQRT / RCP` | 8 / 4 元素/拍 | 10 拍 | 64 项 ROM 分段线性 LUT + 1 次牛顿迭代，fp16 正规域 0 ulp |
 | **CAST** | `fp16 ↔ fp32` | 16→8 / 8→16 元素/拍 | 2 拍 | 复用 fp32→fp16 RNE 转换器与 fp16→fp32 解码器，衔接矩阵（16b）与高精度向量（32b） |
-| **REDUCE** | `MAX / SUM / SQUARE_SUM / ARGMAX` | 16 / 8 元素/拍 | 4 级树 + 2 拍 | 行内 fp32 累加/比较 + 16→1（或 8→1）归约树；支持输出 fp16/fp32；NaN 优先、`+0 > -0`、并列取最小索引；`ARGMAX` 写 4B `u32` 索引 |
+| **REDUCE** | `MAX / SUM / SQUARE_SUM / ARGMAX` | 16 / 8 元素/拍 | 4 级树 + 2 拍 | 行内 fp32 累加/比较 + 16→1（或 8→1）归约树；支持 `fp16 / fp32` 独立输入输出类型（`SRC_DTYPE / DST_DTYPE`）；NaN 优先、`+0 > -0`、并列取最小索引；`ARGMAX` 写 4B `u32` 索引 |
 
 > 注：SFU 只实现 `EXP / RSQRT / RCP` 三个原语，`SILU(x) = x / (1 + exp(-x))` 由编译器用 `VU` 原语在 `UB` 内拼接，不进硬件。
 
