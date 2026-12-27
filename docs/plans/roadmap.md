@@ -40,21 +40,21 @@ python3 tools/layer_fused_check.py  # Qwen 单层融合 PASS
 
 1. **2.1 归档 v0.2 并冻结纯净 ISA v0.3 编码（已完成）**：
    - 已打 `git tag v0.2-qwen-e2e` 存档阶段 1 成果；
-   - 定长 32B 指令包（17 条分组 opcode，含 `NOP/HALT`、`uint32_t flags` 禁 `bool`、2-bit `SRC/DST_DTYPE`、`base[0..7]` 锁存、16×16 分形寻址、转置唯一归属 `MTE_LOAD`、`FIXPIPE_STORE` 融合 `bias/ReLU` 字段、`EWISE` 16-bit 维度 + fp32 立即数、`REDUCE` 32-bit 维度、SFU 收敛为 `EXP/RSQRT/RCP`、去掉 `desc=` 的 `.easm` 语法）已定稿写入 `docs/spec/isa.md`，并同步对齐 `hardware.md` / `accuracy.md`。
+   - 定长 32B 指令包（20 条分组 opcode，含 `NOP/HALT`、一元操作拆为独立 `RELU/EXP/RSQRT/RCP`、`uint32_t flags` 禁 `bool`、2-bit `SRC/DST_DTYPE`、`base[0..7]` 锁存、16×16 分形寻址、转置唯一归属 `MTE_LOAD`、`FIXPIPE_STORE` 融合 `bias/ReLU` 字段、`EWISE` 16-bit 维度 + fp32 立即数、`REDUCE` 32-bit 维度、SFU 收敛为 `EXP/RSQRT/RCP`、去掉 `desc=` 的 `.easm` 语法）已定稿写入 `docs/spec/isa.md`，并同步对齐 `hardware.md` / `accuracy.md`。
 2. **2.2 共享头 `eclipse_isa.h` / `eclipse_pkg.sv` + `.easm` 公共加载库**：
    - 更新 `runtime/include/eclipse_isa.h`（32B `Instruction` 结构体，全字段 `static_assert(sizeof/offsetof)`）与 `rtl/common/eclipse_pkg.sv` 逐位镜像；
-   - 把 `.easm` 解析与 32B 打包从 `tools/eclipse-run.cpp` 抽到 `runtime/`（`easm_loader`）供模拟器和 Verilator 共用，补全 17 条指令往返编解码单测。
+   - 把 `.easm` 解析与 32B 打包从 `tools/eclipse-run.cpp` 抽到 `runtime/`（`easm_loader`）供模拟器和 Verilator 共用，补全 20 条指令往返编解码单测。
 3. **2.3 稀疏 DDR 模型 + Verilator / Yosys 脚手架与 `check-rtl`**：
    - 写按 4KB 页稀疏分配的 DDR C++ 行为模型（`rtl/tb/common/ddr_model.*`，16B 突发、40R/20W 及 10~80 拍随机延迟、16 在飞、翻页惩罚）；
    - 搭建 Verilator 对拍驱动桥、Yosys 综合检查脚本与 CMake `check-rtl` 目标。
 4. **2.4 重写干净 CModel 功能层（`cmodel_exec.cpp`）**：
-   - 移除旧 `UB` 直连 `Cube`、旧 `descPtr` 和 `ACT{SILU}`；升级为 `UB + L0A/L0B/L0C + base[0..7] + e0..e7`；
-   - 实现全部 17 条指令纯功能语义（分形重排/转置、`MATMUL` 预加载旧 `L0C` 对齐硬件顺序、`FIXPIPE_STORE` fp16/fp32 与 bias/ReLU、`VU` fp16/fp32 + `CAST` + `IMM` + `--sfu=lut` 64 项分段线性 + 1 次牛顿），保留 `-O3` / OpenMP 加速。
+   - 移除旧 `UB` 直连 `Cube`、旧 `descPtr` 和 `SILU`；升级为 `UB + L0A/L0B/L0C + base[0..7] + e0..e7`；
+   - 实现全部 20 条指令纯功能语义（分形重排/转置、`MATMUL` 预加载旧 `L0C` 对齐硬件顺序、`FIXPIPE_STORE` fp16/fp32 与 bias/ReLU、`VU` fp16/fp32 + `CAST` + `IMM` + `--sfu=lut` 64 项分段线性 + 1 次牛顿），保留 `-O3` / OpenMP 加速。
 5. **2.5 重写事件驱动时序层 + 重构 `eclipse-run` + 升级 `hazard_check.py`**：
    - 删除旧 `11536` 串行公式，实现事件驱动架构时序层（32B 取指/256B I-Buffer、四条并发队列 `DMA_Q/MTE_Q/CUBE_Q/VEC_Q`、`SYNC` 与 `SET_EVENT/WAIT_EVENT`、`UB` 32-bank 3 端口仲裁 `DMA > MTE > VU`、DDR 延迟与在飞限制、真实硬件吞吐），输出全部 10 项 `perf_*` 与 `--no-overlap` 开关；
    - 重构 `tools/eclipse-run.cpp` 接入 `easm_loader`；升级 `tools/hazard_check.py` 支持 `UB/L0A/L0B/L0C`、`rowBytes`、`IMM`、`CAST` 与事件偏序检查。
 6. **2.6 编译器基础迁移到 v0.3（先用保守 `SYNC` 保通）**：
-   - `EclipseDialect` 新增 `UB/L0A/L0B/L0C` 空间与 `mte_load / fixpipe_store / cast / set_event / wait_event`，`act` 删 `SILU` 加 `RCP`；
+   - `EclipseDialect` 新增 `UB/L0A/L0B/L0C` 空间与 `mte_load / fixpipe_store / cast / set_event / wait_event`，原 `act` 拆分为独立 `relu / exp / rsqrt / rcp` 并移除 `SILU`；
    - `MatmulLowering` 按 `L0A/L0B/L0C ≤ 64KB` 重算分块并走纯 `L0` 单通路（`transB` 下沉至 `MTE_LOAD`，`FIXPIPE_STORE` 融合字段先置 0 留待阶段 4）；`ActLowering` 将 `SILU` 拆解为 `VU` 原语；`EclipseAllocate` 升级为 4 块片上存储独立 free-list；`EclipseToEasm` 去掉 `desc=` 并切纯按字节 `rowBytes`。
 7. **2.7 全量测试迁移 + Qwen 单层 Baseline 体检**：
    - 迁移 golden / lit / e2e 到 v0.3，跑通全量测试（`check-eclipse` / `check-golden` / `check-accuracy` / `check-layer` / `check-layer-fused` / `check-rtl`，容差不放宽）；

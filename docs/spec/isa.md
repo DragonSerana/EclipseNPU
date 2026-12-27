@@ -33,7 +33,7 @@ DDR 静态 4 分区与 `runtime/include/eclipse_isa.h` 完全一致：
 | **`DDR_ACT`** | `0x8000_0000 - 0xBFFF_FFFF` | 1 GiB | 4 KiB 对齐 | 输入输出激活与临时工作区 |
 
 - **DDR 突发**：最小突发粒度 16B；DMA 起始地址要求 16B 对齐，行尾不足 16B 按完整 16B 突发计费。
-- **片上访问边界**：`UB` 内的计算操作数（`ELEMENTWISE_* / ACT / REDUCE / CAST`）必须行连续（packed）；只有 `DMA_*`、`MTE_LOAD`、`FIXPIPE_STORE` 支持 2D stride。
+- **片上访问边界**：`UB` 内的计算操作数（`ELEMENTWISE_* / RELU / EXP / RSQRT / RCP / REDUCE / CAST`）必须行连续（packed）；只有 `DMA_*`、`MTE_LOAD`、`FIXPIPE_STORE` 支持 2D stride。
 
 ---
 
@@ -51,15 +51,15 @@ DDR 静态 4 分区与 `runtime/include/eclipse_isa.h` 完全一致：
   - `3 = INT8`（1B，预留）
 - **引擎 ID `EngineId`**：`0 = DMA`、`1 = MTE`、`2 = CUBE`、`3 = VEC`。
 - **事件槽 `eventId`**：`0..7`（对应硬件事件槽 `e0..e7`）。
-- **`ActKind`**：`0 = RELU`、`1 = EXP`、`2 = RSQRT`、`3 = RCP`（v0.3 移除 `SILU`，由编译器用 `VU` 原语在 `UB` 内拼接）。
 - **`ReduceKind`**：`0 = MAX`、`1 = SUM`、`2 = SQUARE_SUM`、`3 = ARGMAX`。
+- （注：原 `ActKind` 已拆分为独立指令 `RELU / EXP / RSQRT / RCP`；`SILU` 已移除，由编译器用 `VU` 原语在 `UB` 内拼接。）
 
 ### 3.2 `uint32_t flags` 位定义（偏移 `+0x04`）
 
 | 位段 | 宽度 | 名称 | 适用指令与语义 |
 | --- | --- | --- | --- |
 | `[1:0]` | 2b | `SRC_DTYPE` | 主/源数据类型（`0=FP16, 1=BF16, 2=FP32, 3=INT8`）。`FIXPIPE_STORE` 固定填 `2(FP32)`；控制类填 `0` |
-| `[3:2]` | 2b | `DST_DTYPE` | 目标数据类型（`FIXPIPE_STORE / CAST / REDUCE` 生效；`ELEMENTWISE_* / ACT` 填与 `SRC_DTYPE` 相同或由汇编器补齐；其他填 `0`） |
+| `[3:2]` | 2b | `DST_DTYPE` | 目标数据类型（`FIXPIPE_STORE / CAST / REDUCE` 生效；`ELEMENTWISE_* / RELU / EXP / RSQRT / RCP` 填与 `SRC_DTYPE` 相同或由汇编器补齐；其他填 `0`） |
 | `[6:4]` | 3b | `BASE_REG_ID` | 基址寄存器编号 `0..7`（仅 `DMA_LOAD / DMA_STORE / MTE_LOAD / FIXPIPE_STORE` 有效；其他必须为 `0`） |
 | `[7]` | 1b | `RSVD_7` | 保留，必须为 `0` |
 | `[15:8]` | 8b | `OP_FLAGS` | 指令专用标志位（未定义位置 `0`）：<br>• `MATMUL`：bit 8 = `MM_ACCUMULATE`（`0` 覆盖 `L0C`，`1` 预加载旧 `L0C` 累加）<br>• `MTE_LOAD`：bit 8 = `MTE_TRANSPOSE_16X16`（`0` 常规重排，`1` 随路 16×16 块转置）<br>• `FIXPIPE_STORE`：bit 8 = `FIXPIPE_BIAS_EN`（`1` 在 fp32 下加 `biasAddr`），bit 9 = `FIXPIPE_RELU_EN`（`1` 写回前融合 ReLU），bit 10 = `FIXPIPE_BIAS_FP32`（`0` 表示 `biasAddr` 为 fp16，`1` 表示 fp32，仅 `BIAS_EN=1` 时有效）<br>• `ELEMENTWISE_*`：bit 8 = `EWISE_IMM_EN`（`0` 时 `w4` 为 `rhsAddr`，`1` 时 `w4` 为 fp32 标量立即数位模式） |
@@ -85,9 +85,12 @@ DDR 静态 4 分区与 `runtime/include/eclipse_isa.h` 完全一致：
 | | `0x41` | `ELEMENTWISE_SUB` | `VEC_Q` | `UB` 逐元素减（支持广播与标量立即数，fp16/fp32） |
 | | `0x42` | `ELEMENTWISE_MUL` | `VEC_Q` | `UB` 逐元素乘（支持广播与标量立即数，fp16/fp32） |
 | | `0x43` | `ELEMENTWISE_DIV` | `VEC_Q` | `UB` 逐元素除（复用 SFU `RCP`，支持广播与标量立即数，fp16/fp32） |
-| | `0x44` | `ACT` | `VEC_Q` | `UB` 一元操作：`RELU / EXP / RSQRT / RCP`（fp16/fp32） |
-| | `0x45` | `REDUCE` | `VEC_Q` | `UB` 逐行归约：`MAX / SUM / SQUARE_SUM / ARGMAX` |
-| | `0x46` | `CAST` | `VEC_Q` | `UB` 精度转换：`fp16 ↔ fp32` |
+| | `0x44` | `RELU` | `VEC_Q` | `UB` 逐元素 ReLU：符号位清零，NaN 保持（fp16/fp32） |
+| | `0x45` | `EXP` | `VEC_Q` | `UB` 逐元素指数 $e^x$，SFU 64 项 LUT（fp16/fp32） |
+| | `0x46` | `RSQRT` | `VEC_Q` | `UB` 逐元素平方根倒数 $1/\sqrt{x}$，SFU 64 项 LUT + 1 次牛顿（fp16/fp32） |
+| | `0x47` | `RCP` | `VEC_Q` | `UB` 逐元素倒数 $1/x$，SFU 64 项 LUT + 1 次牛顿（fp16/fp32） |
+| | `0x48` | `REDUCE` | `VEC_Q` | `UB` 逐行归约：`MAX / SUM / SQUARE_SUM / ARGMAX` |
+| | `0x49` | `CAST` | `VEC_Q` | `UB` 精度转换：`fp16 ↔ fp32` |
 
 ### 3.4 每条指令 32B 精确字节布局
 
@@ -102,7 +105,7 @@ DDR 静态 4 分区与 `runtime/include/eclipse_isa.h` 完全一致：
 | **`FIXPIPE_STORE`** | `u32 dstAddr` | `u32 srcAddr` | `u32 biasAddr` | `u32 rows` | `u32 cols` | `u32 dstStride` |
 | **`MATMUL`** | `u32 dstAddr` | `u32 lhsAddr` | `u32 rhsAddr` | `u32 M` | `u32 N` | `u32 K` |
 | **`ELEMENTWISE_*`** | `u32 dstAddr` | `u32 lhsAddr` | `u32 rhsOrImm` | `u16 rows` (`+0x14`)<br>`u16 cols` (`+0x16`) | `u16 rhsBlk` (`+0x18`)<br>`u16 rhsStride` (`+0x1A`) | `u32 reserved` (0) |
-| **`ACT`** | `u32 dstAddr` | `u32 srcAddr` | `u32 n` | `u32 kind` | `0` | `0` |
+| **`RELU / EXP / RSQRT / RCP`** | `u32 dstAddr` | `u32 srcAddr` | `u32 n` | `0` | `0` | `0` |
 | **`REDUCE`** | `u32 dstAddr` | `u32 idxAddr` | `u32 srcAddr` | `u32 rows` | `u32 cols` | `u32 kind` |
 | **`CAST`** | `u32 dstAddr` | `u32 srcAddr` | `u32 n` | `0` | `0` | `0` |
 
@@ -123,9 +126,8 @@ struct alignas(32) Instruction {
       uint16_t rows, cols, rhsBlk, rhsStride;
       uint32_t reserved;
     } ewise;
-    struct { uint32_t dstAddr, srcAddr, n, kind, rsvd0, rsvd1; } act;
+    struct { uint32_t dstAddr, srcAddr, n, rsvd0, rsvd1, rsvd2; } unary; // RELU / EXP / RSQRT / RCP / CAST
     struct { uint32_t dstAddr, idxAddr, srcAddr, rows, cols, kind; } reduce;
-    struct { uint32_t dstAddr, srcAddr, n, rsvd0, rsvd1, rsvd2; } cast;
     struct { uint32_t engine, eventId, rsvd[4]; } event;
   };
 };
@@ -214,10 +216,13 @@ $m_1 = m \gg 4,\; m_0 = m \ \& \ 15$；$k_1 = k \gg 4,\; k_0 = k \ \& \ 15$；$n
 - **原地与重叠规则**：`dst == lhs` 完全重合允许（部分重叠禁止）；`dst == rhs` 仅在非广播（`rhsBlk == cols && rhsStride == cols`）且完全重合时允许，广播模式禁止 `dst` 与 `rhs` 任何重叠（`EWISE_IMM_EN = 1` 时仅受 `dst / lhs` 规则约束）。`cmodel_exec` 与 `hazard_check.py` 按此统一校验。
 - `ELEMENTWISE_DIV` 硬件复用 SFU `RCP` 再乘 `lhs`（精度合同见 `docs/spec/accuracy.md`）。
 
-### 6.7 `ACT`
-- 对 `UB[srcAddr]` 起的连续 `n` 个元素做一元运算写入 `UB[dstAddr]`，支持 `SRC_DTYPE = FP16` 或 `FP32`（同类型进出），支持原位（`dstAddr == srcAddr`）。
-- `kind`：`0 = RELU`（符号位清零，NaN 保持）、`1 = EXP`、`2 = RSQRT`、`3 = RCP`。
-- 不再提供硬件 `SILU`；`SILU(x) = x / (1 + exp(-x))` 由编译器用 `ELEMENTWISE_MUL(imm=-1.0)` + `ACT{EXP}` + `ELEMENTWISE_ADD(imm=1.0)` + `ELEMENTWISE_DIV`（或 `ACT{RCP}` + `MUL`）在 `UB` 内拼接。
+### 6.7 `RELU / EXP / RSQRT / RCP`
+- 4 条独立一元指令共用相同布局，对 `UB[srcAddr]` 起的连续 `n` 个元素执行运算写入 `UB[dstAddr]`，支持 `SRC_DTYPE = FP16` 或 `FP32`（同类型进出），支持原位（`dstAddr == srcAddr`）：
+  - `RELU`：符号位清零（负数置 `+0.0`），NaN 保持；
+  - `EXP`：$e^x$，SFU 64 项 ROM 分段线性 LUT；
+  - `RSQRT`：$1/\sqrt{x}$，SFU 64 项 ROM 分段线性 LUT + 1 次牛顿迭代；
+  - `RCP`：$1/x$，SFU 64 项 ROM 分段线性 LUT + 1 次牛顿迭代。
+- 不再提供硬件 `SILU`；`SILU(x) = x / (1 + exp(-x))` 由编译器用 `ELEMENTWISE_MUL(imm=-1.0)` + `EXP` + `ELEMENTWISE_ADD(imm=1.0)` + `ELEMENTWISE_DIV`（或 `RCP` + `MUL`）在 `UB` 内拼接。
 
 ### 6.8 `REDUCE`
 - 对 `UB[srcAddr]` 的 `[rows, cols]`（packed，支持 `rows, cols` 达 32 位，覆盖 `vocab = 151936`）逐行归约，输出值 `[rows, 1]` 写入 `UB[dstAddr]`；`ARGMAX` 额外写 `[rows, 1]` 的 `u32` 局部行内索引（0 起）到 `UB[idxAddr]`（其他 `kind` 时 `idxAddr` 必须为 `0`）。
@@ -249,7 +254,7 @@ $m_1 = m \gg 4,\; m_0 = m \ \& \ 15$；$k_1 = k \gg 4,\; k_0 = k \ \& \ 15$；$n
 | `FIXPIPE_STORE` | `FIXPIPE_STORE dst=0x... src=0x... rows=M cols=N dstStride=S dstDtype=fp16\|fp32 [bias=0x...] [biasDtype=fp16\|fp32] [relu=0\|1] [base=0..7]` |
 | `MATMUL` | `MATMUL dst=0x... lhs=0x... rhs=0x... M=M N=N K=K acc=0\|1 [dtype=fp16]` |
 | `ELEMENTWISE_*` | `ELEMENTWISE_ADD dst=0x... lhs=0x... rhs=0x... rows=R cols=C blk=B stride=S [dtype=fp16\|fp32]`<br>或立即数：`ELEMENTWISE_MUL dst=0x... lhs=0x... imm=-1.0 rows=R cols=C [dtype=fp16\|fp32]` |
-| `ACT` | `ACT dst=0x... src=0x... n=N kind=RELU\|EXP\|RSQRT\|RCP [dtype=fp16\|fp32]` |
+| `RELU / EXP / RSQRT / RCP` | `EXP dst=0x... src=0x... n=N [dtype=fp16\|fp32]`（`RELU / RSQRT / RCP` 同） |
 | `REDUCE` | `REDUCE dst=0x... idx=0x... src=0x... rows=R cols=C kind=MAX\|SUM\|SQUARE_SUM\|ARGMAX [dtype=fp16\|fp32] [dstDtype=fp16\|fp32]` |
 | `CAST` | `CAST dst=0x... src=0x... n=N srcDtype=fp16\|fp32 dstDtype=fp16\|fp32` |
 
@@ -286,7 +291,7 @@ HALT
 # x_fp32 占 64KB (0x10010000..0x10020000)，tmp_fp32 占 64KB (0x10020000..0x10030000)
 CAST            dst=0x10010000 src=0x10000000 n=16384 srcDtype=fp16 dstDtype=fp32
 ELEMENTWISE_MUL dst=0x10020000 lhs=0x10010000 imm=-1.0 rows=16 cols=1024 dtype=fp32
-ACT             dst=0x10020000 src=0x10020000 n=16384 kind=EXP dtype=fp32
+EXP             dst=0x10020000 src=0x10020000 n=16384 dtype=fp32
 ELEMENTWISE_ADD dst=0x10020000 lhs=0x10020000 imm=1.0  rows=16 cols=1024 dtype=fp32
 ELEMENTWISE_DIV dst=0x10020000 lhs=0x10010000 rhs=0x10020000 rows=16 cols=1024 blk=1024 stride=1024 dtype=fp32
 CAST            dst=0x10000000 src=0x10020000 n=16384 srcDtype=fp32 dstDtype=fp16

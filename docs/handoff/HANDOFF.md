@@ -13,7 +13,7 @@
 
 - **项目**：个人求职项目（主攻 **AI 编译器 / 算子开发**），从零做 NPU 的 ISA + MLIR 编译器 + C++ 模拟器 + SystemVerilog RTL，跑通 **Qwen2.5-0.5B** 并和 PyTorch 对拍。保留完整 RTL 是为了吃透底层硬件规律，反哺算子与编译器优化。
 - **沟通风格**：中文，短、直接、说人话；**禁止**堆 AI 套话（如“唯一真相/硬门禁/双轨/底座/锚点”）。
-- **干净切换约定（v0.3 不背 v0.2 兼容）**：阶段 1（v0.2 跑通完整 24 层 Qwen2.5-0.5B）已通过 `git tag v0.2-qwen-e2e` 永久存档。v0.3 采用 **定长 32 字节指令包**（无 `descPtr`，`.easm` 去掉 `desc=0x...`）与 **纯净 `UB → MTE → L0 → Cube → Fixpipe → UB` 单通路**（`UB` 只接 `DMA / MTE / VU`，`Cube` 只接 `L0A/L0B/L0C`），不保留 `11536` 旧串行模式、旧 `UB` 兼容通路或 `ACT{SILU}` 指令。
+- **干净切换约定（v0.3 不背 v0.2 兼容）**：阶段 1（v0.2 跑通完整 24 层 Qwen2.5-0.5B）已通过 `git tag v0.2-qwen-e2e` 永久存档。v0.3 采用 **定长 32 字节指令包**（无 `descPtr`，`.easm` 去掉 `desc=0x...`）与 **纯净 `UB → MTE → L0 → Cube → Fixpipe → UB` 单通路**（`UB` 只接 `DMA / MTE / VU`，`Cube` 只接 `L0A/L0B/L0C`），不保留 `11536` 旧串行模式、旧 `UB` 兼容通路或 `SILU` 指令。
 - **统一命名与关键约定**：片上存储叫 `UB`（512KB）、`L0A / L0B / L0C`（16×16 分形排布）；搬运叫 `DMA`（纯按字节 `rowBytes` + 预留 `dtype`）、`MTE / Fixpipe`（`MTE_LOAD` 做 `ND → 16×16` 重排/转置，`FIXPIPE_STORE` 支持写回 fp16/fp32）；计算叫 `TU / Cube`（fp16）、`VU`（支持 fp16/fp32 + `CAST` + 立即数，SFU 只留 `EXP/RSQRT/RCP`，`SILU` 由编译器拼接）；控制叫 `Scalar Frontend / Sequencer`（8 个只读基址寄存器 `base[0..7]`，发射时锁存，无分支跳转）；同步只留 `SYNC` + `SET_EVENT / WAIT_EVENT`；硬件结构体禁 `bool`（统一 `uint32_t flags`）；模拟器功能层与事件驱动时序层严格分离（`--no-overlap` 作串行对照）。
 - **分工与节奏**：
   - 编译器 / 算子 / 模拟器主线：先讲清楚目标和思路，由用户自己实现，AI 负责看问题和 review。
@@ -49,7 +49,7 @@
 
 ## 3. 下一步（`roadmap.md` 阶段 2：干净切到 ISA v0.3，2.1 已完成）
 
-- **已完成（2.1）**：已打 `git tag v0.2-qwen-e2e` 存档阶段 1；纯净 **ISA v0.3 定长 32B 完整编码表**（17 条分组 opcode 含 `NOP/HALT`、`uint32_t flags` 禁 `bool`、2-bit `SRC/DST_DTYPE`、`base[0..7]` 发射拍锁存、16×16 分形寻址、转置唯一归属 `MTE_LOAD`、`FIXPIPE_STORE` 融合 `bias/ReLU`、`EWISE` 16-bit 维度 + 立即数、`REDUCE` 32-bit 维度、`.easm` 去 `desc=` 新语法）已冻结写入 `docs/spec/isa.md`，并同步对齐 `hardware.md` / `accuracy.md`。
+- **已完成（2.1）**：已打 `git tag v0.2-qwen-e2e` 存档阶段 1；纯净 **ISA v0.3 定长 32B 完整编码表**（20 条分组 opcode 含 `NOP/HALT`、一元操作拆为独立 `RELU / EXP / RSQRT / RCP`、`uint32_t flags` 禁 `bool`、2-bit `SRC/DST_DTYPE`、`base[0..7]` 发射拍锁存、16×16 分形寻址、转置唯一归属 `MTE_LOAD`、`FIXPIPE_STORE` 融合 `bias/ReLU`、`EWISE` 16-bit 维度 + 立即数、`REDUCE` 32-bit 维度、`.easm` 去 `desc=` 新语法）已冻结写入 `docs/spec/isa.md`，并同步对齐 `hardware.md` / `accuracy.md`。
 - **下一任务（2.2）**：更新 `runtime/include/eclipse_isa.h`（32B 结构体 + 全字段 `static_assert`）与 `rtl/common/eclipse_pkg.sv` 逐位镜像，并把 `.easm` 解析与 32B 打包从 `tools/eclipse-run.cpp` 抽到 `runtime/`（`easm_loader`）配齐往返编解码单测；
 - **后续（2.3 → 2.7）**：2.3 稀疏按页 DDR 模型 + Verilator/Yosys 脚手架与 `check-rtl` → 2.4 重写干净 CModel 功能层 → 2.5 重写事件驱动时序层 + `eclipse-run` + `hazard_check.py` → 2.6 编译器基础迁移到 v0.3（保守 `SYNC`、L0 ≤ 64KB 分块、`SILU` 拆 VU 原语）→ 2.7 全量测试迁移与 Qwen 单层 Baseline 体检。
 

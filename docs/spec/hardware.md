@@ -160,7 +160,7 @@ flowchart TD
 | **EWISE ALU** | `ADD / SUB / MUL` | 16 / 8 元素/拍 | 4 拍 | fp32 运算；输出 fp16 时做 RNE，输出 fp32 时原样写回；支持标量立即数模式（免小常量 DMA） |
 | **广播缓存** | `rhsBlk / rhsStride` / 立即数 | 0 额外读 | 按块预加载 | 内置 256B RHS 缓存，行/列广播、RoPE 块重复与标量立即数不反复抢 `UB` |
 | **EWISE DIV** | `DIV` | 8 / 4 元素/拍 | 10 拍 | 复用 SFU `RCP` 再乘 `lhs` |
-| **ACT RELU** | `RELU` | 16 / 8 元素/拍 | 2 拍 | 符号位清零，受 32B/拍写口限制 |
+| **ALU RELU** | `RELU` | 16 / 8 元素/拍 | 2 拍 | 符号位清零，受 32B/拍写口限制 |
 | **SFU EXP** | `EXP` | 8 / 4 元素/拍 | 8 拍 | $e^x = 2^n \cdot 2^f$，64 项 ROM 分段线性 LUT，fp16 正规域 ≤ 1 ulp，溢出出 `inf` |
 | **SFU RSQRT / RCP** | `RSQRT / RCP` | 8 / 4 元素/拍 | 10 拍 | 64 项 ROM 分段线性 LUT + 1 次牛顿迭代，fp16 正规域 0 ulp |
 | **CAST** | `fp16 ↔ fp32` | 16→8 / 8→16 元素/拍 | 2 拍 | 复用 fp32→fp16 RNE 转换器与 fp16→fp32 解码器，衔接矩阵（16b）与高精度向量（32b） |
