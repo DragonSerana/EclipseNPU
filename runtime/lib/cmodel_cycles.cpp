@@ -1,81 +1,200 @@
-// 周期模型：每条 opcode 一个函数，CModel::computeCycles 只做派发。
-#include "cmodel.h"
-#include "eclipse_assert.h"
+// EclipseNPU v0.3 单指令资源与时序估算（依据 docs/spec/hardware.md §3）
+#include "simulator.h"
+
+#include <algorithm>
 #include <cstdint>
 
-using namespace eclipse_runtime;
+namespace eclipse_runtime {
 
 namespace {
 
-uint64_t cyclesDma(const CModel &sim, uint32_t descPtr, bool isLoad) {
-  const auto *desc = reinterpret_cast<const DMAParam *>(sim.ddr(descPtr));
-  const uint32_t stride = isLoad ? desc->srcStride : desc->dstStride;
-  const uint32_t rowBytes = desc->cols * DTYPE_SIZE;
-  uint64_t bursts = 0;
-  for (uint32_t i = 0; i < desc->rows; i++) {
-    const uint32_t start = desc->ddrAddr + stride * i;
-    // 结尾所在块 - 开头所在块
-    bursts +=
-        (start + rowBytes - 1) / DMA_BURST_BYTES - start / DMA_BURST_BYTES + 1;
+constexpr uint64_t kDdrReadLat = 40;
+constexpr uint64_t kDdrWriteLat = 20;
+constexpr uint64_t kDdrMaxInflight = 16;
+constexpr uint64_t kDdrBurstsPerCycle = 2; // 32B/拍 = 2 x 16B
+constexpr uint64_t kMteBytesPerCycle = 64;
+constexpr uint64_t kCubeDrainCycles = 6;
+constexpr uint64_t kCubeL0cCycles = 16;
+
+uint64_t countRowBursts(uint32_t startAddr, uint32_t rowBytes) {
+  if (rowBytes == 0)
+    return 0;
+  uint64_t b0 = startAddr / DMA_BURST_BYTES;
+  uint64_t b1 =
+      (static_cast<uint64_t>(startAddr) + rowBytes - 1u) / DMA_BURST_BYTES;
+  return b1 - b0 + 1u;
+}
+
+OpTiming timingDma(const Instruction &inst, bool isLoad) {
+  OpTiming t{};
+  const auto &p = inst.dma;
+  if (p.rows == 0 || p.rowBytes == 0)
+    return t;
+
+  uint64_t totalBursts = 0;
+  uint32_t stride = isLoad ? p.srcStride : p.dstStride;
+  for (uint32_t r = 0; r < p.rows; ++r) {
+    uint32_t addr = p.ddrAddr + r * stride;
+    totalBursts += countRowBursts(addr, p.rowBytes);
   }
-  return ceilDiv(bursts * DMA_BURST_BYTES, DMA_BYTES_PER_CYCLE) +
-         DMA_FIXED_OVERHEAD;
-}
+  uint64_t useful = static_cast<uint64_t>(p.rows) * p.rowBytes;
+  uint64_t burstBytes = totalBursts * DMA_BURST_BYTES;
+  uint64_t busCycles = ceilDiv(totalBursts, kDdrBurstsPerCycle);
+  uint64_t lat = isLoad ? kDdrReadLat : kDdrWriteLat;
 
-uint64_t cyclesMatmul(const CModel &sim, uint32_t descPtr) {
-  const auto *desc = reinterpret_cast<const MatmulParam *>(sim.ddr(descPtr));
-  return ceilDiv(desc->M * desc->N, MAC_PER_CYCLE) * desc->K;
-}
+  // 在飞窗口停顿解析估算：当突发数超过 16 且延迟大于发满窗口 (8 拍) 时产生
+  uint64_t inflightStall = 0;
+  if (totalBursts > kDdrMaxInflight) {
+    uint64_t windows = ceilDiv(totalBursts, kDdrMaxInflight) - 1u;
+    uint64_t issuePerWin = kDdrMaxInflight / kDdrBurstsPerCycle; // 8 cycles
+    if (lat > issuePerWin)
+      inflightStall = windows * (lat - issuePerWin);
+  }
 
-/// 四则走 SIMD 引擎
-uint64_t cyclesElementwise(const CModel &sim, uint32_t descPtr) {
-  const auto *desc = reinterpret_cast<const EwiseParam *>(sim.ddr(descPtr));
-  return ceilDiv(static_cast<uint64_t>(desc->rows) * desc->cols,
-                 ELEM_PER_CYCLE);
-}
-
-uint64_t cyclesAct(const CModel &sim, uint32_t descPtr) {
-  // RELU 走 SIMD 满速；EXP/RSQRT/SILU 走 SFU，约 1/4 吞吐 + 一次固定开销。
-  const auto *desc = reinterpret_cast<const ActParam *>(sim.ddr(descPtr));
-  if (desc->kind == ActKind::RELU)
-    return ceilDiv(desc->n, ELEM_PER_CYCLE);
-  return ceilDiv(desc->n, SFU_ELEM_PER_CYCLE) + ACT_FIXED_OVERHEAD;
-}
-
-uint64_t cyclesReduce(const CModel &sim, uint32_t descPtr) {
-  // 每行独立：ceil(cols / ELEM_PER_CYCLE) 拍读数 + 跨 lane 归约树
-  const auto *desc = reinterpret_cast<const ReduceParam *>(sim.ddr(descPtr));
-  const uint32_t elemPerCycle = (desc->kind == ReduceKind::ARGMAX)
-                                    ? ARGMAX_ELEM_PER_CYCLE
-                                    : ELEM_PER_CYCLE;
-  return ceilDiv(static_cast<uint64_t>(desc->rows) * desc->cols, elemPerCycle) +
-         static_cast<uint64_t>(desc->rows) * REDUCE_TREE_STEPS;
+  t.ddrBursts = totalBursts;
+  t.ddrLatency = lat;
+  t.ddrInflightStall = inflightStall;
+  t.duration = busCycles + lat + inflightStall;
+  t.dmaBytesUseful = useful;
+  t.dmaBytesBurst = burstBytes;
+  // DMA_LOAD 若直接写 L0A/L0B 不碰 UB
+  bool touchesUb =
+      !isLoad || (p.localAddr >= UB_BASE && p.localAddr < UB_BASE + UB_SIZE);
+  if (touchesUb) {
+    t.touchesUB = 1u;
+    t.ubActiveCycles = static_cast<uint32_t>(busCycles);
+    t.ubBanksPerCycle = 8u; // 32B/拍 ÷ 4B/Bank
+  }
+  return t;
 }
 
 } // namespace
 
-uint64_t CModel::computeCycles(const Instruction &inst) const {
-  switch (inst.opcode) {
+OpTiming estimateOpTiming(const Instruction &inst) {
+  OpTiming t{};
+  OpCode op = static_cast<OpCode>(inst.opcode);
+  DType srcDt = getSrcDType(inst.flags);
+  DType dstDt = getDstDType(inst.flags);
+
+  switch (op) {
+  case OpCode::NOP:
+  case OpCode::SYNC:
+  case OpCode::HALT:
+  case OpCode::SET_EVENT:
+  case OpCode::WAIT_EVENT:
+    return t;
+
   case OpCode::DMA_LOAD:
-    return cyclesDma(*this, inst.descPtr, true);
+    return timingDma(inst, true);
   case OpCode::DMA_STORE:
-    return cyclesDma(*this, inst.descPtr, false);
-  case OpCode::MATMUL:
-    return cyclesMatmul(*this, inst.descPtr);
+    return timingDma(inst, false);
+
+  case OpCode::MTE_LOAD: {
+    const auto &p = inst.mteLoad;
+    uint64_t M1 = ceilDiv(p.rows, CUBE_TILE);
+    uint64_t K1 = ceilDiv(p.cols, CUBE_TILE);
+    uint64_t bytes = M1 * K1 * CUBE_TILE * CUBE_TILE * 2u;
+    uint64_t cyc = std::max<uint64_t>(1, ceilDiv(bytes, kMteBytesPerCycle) + 2);
+    t.duration = cyc;
+    t.touchesUB = 1u;
+    t.ubActiveCycles = static_cast<uint32_t>(ceilDiv(bytes, kMteBytesPerCycle));
+    t.ubBanksPerCycle = 16u; // 64B/拍 ÷ 4B/Bank
+    return t;
+  }
+
+  case OpCode::FIXPIPE_STORE: {
+    const auto &p = inst.fixpipe;
+    uint64_t M1 = ceilDiv(p.rows, CUBE_TILE);
+    uint64_t N1 = ceilDiv(p.cols, CUBE_TILE);
+    uint64_t l0cBytes = M1 * N1 * CUBE_TILE * CUBE_TILE * 4u;
+    uint64_t outBytes =
+        static_cast<uint64_t>(p.rows) * p.cols * dtypeBytes(dstDt);
+    uint64_t pipe = ceilDiv(std::max(l0cBytes, outBytes), kMteBytesPerCycle);
+    uint64_t overhead = 4u + ((inst.flags & FIXPIPE_BIAS_EN) ? 2u : 0u);
+    t.duration = pipe + overhead;
+    t.touchesUB = 1u;
+    t.ubActiveCycles = static_cast<uint32_t>(std::max<uint64_t>(1, pipe));
+    t.ubBanksPerCycle = 16u;
+    return t;
+  }
+
+  case OpCode::MATMUL: {
+    const auto &p = inst.matmul;
+    uint64_t mTiles = ceilDiv(p.M, CUBE_TILE);
+    uint64_t nTiles = ceilDiv(p.N, CUBE_TILE);
+    uint64_t numTiles = mTiles * nTiles;
+    uint64_t preload = (inst.flags & MM_ACCUMULATE) ? kCubeL0cCycles : 0u;
+    uint64_t perTile = preload + p.K + kCubeDrainCycles + kCubeL0cCycles;
+    t.duration = numTiles * perTile;
+    t.macActiveOps = static_cast<uint64_t>(p.M) * p.N * p.K;
+    t.macTotalSlots = numTiles * CUBE_TILE * CUBE_TILE * p.K;
+    return t;
+  }
+
   case OpCode::ELEMENTWISE_ADD:
   case OpCode::ELEMENTWISE_SUB:
   case OpCode::ELEMENTWISE_MUL:
-  case OpCode::ELEMENTWISE_DIV:
-    return cyclesElementwise(*this, inst.descPtr);
-  case OpCode::ACT:
-    return cyclesAct(*this, inst.descPtr);
-  case OpCode::REDUCE:
-    return cyclesReduce(*this, inst.descPtr);
-  case OpCode::SYNC:
-    // 目前为串行，后续排流水后根据木桶效应取值
-    return 0;
-  default:
-    ECLIPSE_ASSERT(false, "computeCycles: opcode not implemented");
-    return 0;
+  case OpCode::ELEMENTWISE_DIV: {
+    const auto &p = inst.ewise;
+    uint64_t n = static_cast<uint64_t>(p.rows) * p.cols;
+    bool isFp32 = (srcDt == DType::FP32);
+    bool isDiv = (op == OpCode::ELEMENTWISE_DIV);
+    uint64_t thr = isDiv ? (isFp32 ? 4u : 8u) : (isFp32 ? 8u : 16u);
+    uint64_t pipe = isDiv ? 10u : 4u;
+    uint64_t body = ceilDiv(n, thr);
+    t.duration = body + pipe;
+    t.touchesUB = 1u;
+    t.ubActiveCycles = static_cast<uint32_t>(body);
+    t.ubBanksPerCycle = isDiv ? 8u : 16u;
+    return t;
   }
+
+  case OpCode::RELU: {
+    uint64_t thr = (srcDt == DType::FP32) ? 8u : 16u;
+    uint64_t body = ceilDiv(inst.unary.n, thr);
+    t.duration = body + 2u;
+    t.touchesUB = 1u;
+    t.ubActiveCycles = static_cast<uint32_t>(body);
+    t.ubBanksPerCycle = 16u;
+    return t;
+  }
+
+  case OpCode::EXP:
+  case OpCode::RSQRT:
+  case OpCode::RCP: {
+    uint64_t thr = (srcDt == DType::FP32) ? 4u : 8u;
+    uint64_t pipe = (op == OpCode::EXP) ? 8u : 10u;
+    uint64_t body = ceilDiv(inst.unary.n, thr);
+    t.duration = body + pipe;
+    t.touchesUB = 1u;
+    t.ubActiveCycles = static_cast<uint32_t>(body);
+    t.ubBanksPerCycle = 8u;
+    return t;
+  }
+
+  case OpCode::CAST: {
+    uint64_t thr = 8u; // 16 fp16 -> 8x2 or 8 fp32 -> 8 fp16 (32B write limit)
+    uint64_t body = ceilDiv(inst.unary.n, thr);
+    t.duration = body + 2u;
+    t.touchesUB = 1u;
+    t.ubActiveCycles = static_cast<uint32_t>(body);
+    t.ubBanksPerCycle = 12u;
+    return t;
+  }
+
+  case OpCode::REDUCE: {
+    const auto &p = inst.reduce;
+    uint64_t thr = (srcDt == DType::FP32) ? 8u : 16u;
+    uint64_t body = static_cast<uint64_t>(p.rows) * ceilDiv(p.cols, thr);
+    uint64_t tree = static_cast<uint64_t>(p.rows) * 6u; // 4-level tree + 2
+    t.duration = body + tree;
+    t.touchesUB = 1u;
+    t.ubActiveCycles = static_cast<uint32_t>(body);
+    t.ubBanksPerCycle = 16u;
+    return t;
+  }
+  }
+  return t;
 }
+
+} // namespace eclipse_runtime

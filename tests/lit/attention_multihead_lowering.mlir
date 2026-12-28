@@ -2,15 +2,15 @@
 // RUN: %eclipse-opt %s --one-shot-bufferize="bufferize-function-boundaries" --convert-linalg-to-eclipse --eclipse-elide-copies --canonicalize --eclipse-allocate=layout=bump --eclipse-to-easm=output-easm=%t.easm
 // RUN: cat %t.easm | %FileCheck %s --check-prefix=EASM
 
-// 多头 + GQA 的 3D 链：每个 head 走一遍 8-op 链（QK^T 用 transB，kv = head floordiv 2）。
-// 2 个 head × 3 条 MATMUL（QK 1 块 + PV 2 块）= 6 条。
-// IR: eclipse.matmul {{.*}}transB = true
+// 多头 + GQA 的 3D 链：每个 head 走一遍 v0.3 L0 单通路（QK^T 用 mte_load transpose，kv = head floordiv 2）。
+// 2 个 head × 2 条 MATMUL（QK 1 块 + PV 1 块）= 4 条。
+// IR: eclipse.mte_load {{.*}}transpose = true
 // IR: eclipse.reduce {{.*}}kind = max
-// IR: eclipse.act {{.*}}kind = exp
+// IR: eclipse.exp
 // IR: eclipse.reduce {{.*}}kind = sum
 // IR: eclipse.matmul {{.*}}accumulate = false}
 // EASM-COUNT-4: MATMUL
-// EASM: DMA_STORE {{.*}}rows=32 cols=16
+// EASM: DMA_STORE {{.*}}rows=32 rowBytes=32
 
 #in3d   = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
 #redcol = affine_map<(d0, d1, d2) -> (d0, d1, 0)>

@@ -121,6 +121,14 @@ inline uint32_t loadU32(const void *p) {
 
 inline void storeU32(void *p, uint32_t v) { std::memcpy(p, &v, sizeof(v)); }
 
+inline float loadF32(const void *p) {
+  float v;
+  std::memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+inline void storeF32(void *p, float v) { std::memcpy(p, &v, sizeof(v)); }
+
 } // namespace eclipse_runtime
 
 #endif

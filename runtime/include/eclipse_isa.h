@@ -1,127 +1,361 @@
 #ifndef ECLIPSE_ISA_H
 #define ECLIPSE_ISA_H
 
+#include <cstddef>
 #include <cstdint>
-#include <stddef.h>
+#include <type_traits>
 
 namespace eclipse_runtime {
 
-// Memory Define
-constexpr uint32_t SRAM_ADDR = 0x10000000;
+// ============================================================================
+// On-chip scratchpad address map (v0.3, total 704 KiB)
+// ============================================================================
+constexpr uint32_t UB_BASE = 0x10000000;
+constexpr uint32_t UB_SIZE = 0x00080000;  // 512 KiB
+constexpr uint32_t L0A_BASE = 0x10080000; // 64 KiB
+constexpr uint32_t L0A_SIZE = 0x00010000;
+constexpr uint32_t L0B_BASE = 0x10090000; // 64 KiB
+constexpr uint32_t L0B_SIZE = 0x00010000;
+constexpr uint32_t L0C_BASE = 0x100A0000; // 64 KiB (fp32 accumulator)
+constexpr uint32_t L0C_SIZE = 0x00010000;
+
+// Hardware geometry & bus constants
+constexpr uint32_t UB_NUM_BANKS = 32;
+constexpr uint32_t UB_BANK_BYTES = 4;
+constexpr uint32_t L0A_NUM_BANKS = 16;
+constexpr uint32_t L0A_BANK_BYTES = 2;
+constexpr uint32_t L0B_NUM_BANKS = 16;
+constexpr uint32_t L0B_BANK_BYTES = 2;
+constexpr uint32_t L0C_NUM_BANKS = 16;
+constexpr uint32_t L0C_BANK_BYTES = 4;
+
+constexpr uint32_t DMA_ALIGN_BYTES = 16;
+constexpr uint32_t DMA_BURST_BYTES = 16;
+constexpr uint32_t DDR_BUS_BYTES = 32;
+constexpr uint32_t CUBE_TILE = 16;
+constexpr uint32_t NUM_BASE_REGS = 8;
+constexpr uint32_t NUM_EVENTS = 8;
+constexpr uint32_t QUEUE_DEPTH = 4;
+constexpr uint32_t INSN_BYTES = 32;
+
+// ============================================================================
+// DDR static partitions (2 GiB: 0x40000000 .. 0xC0000000)
+// NOTE: Keep plain decimal/hex expressions (no digit separators) so
+// tools/plan_ddr_layout.py can parse these constants directly.
+// ============================================================================
 constexpr uint32_t DDR_ADDR = 0x40000000;
+constexpr uint32_t DDR_SIZE = 0x80000000;
 
-constexpr uint32_t SRAM_SIZE = 0x80000;
-constexpr uint32_t DDR_SIZE = 0x80000000; // v0.2: 1GB -> 2GB
-
-// 正式 DDR 静态分区（2 GiB: 0x40000000 .. 0xC0000000）
-constexpr uint32_t DDR_CMD_BASE = DDR_ADDR;                        // 0x40000000
-constexpr uint32_t DDR_CMD_SIZE = 0x01000000;                      // 16 MiB
-constexpr uint32_t DDR_WEIGHT_BASE = DDR_CMD_BASE + DDR_CMD_SIZE;  // 0x41000000
-constexpr uint32_t DDR_WEIGHT_SIZE = 0x3C000000;                   // 960 MiB
-constexpr uint32_t DDR_KV_BASE = DDR_WEIGHT_BASE + DDR_WEIGHT_SIZE;// 0x7D000000
-constexpr uint32_t DDR_KV_SIZE = 0x03000000;                       // 48 MiB
-constexpr uint32_t DDR_ACT_BASE = DDR_KV_BASE + DDR_KV_SIZE;       // 0x80000000
-constexpr uint32_t DDR_ACT_SIZE = DDR_SIZE - (DDR_ACT_BASE - DDR_ADDR); // 1 GiB
-constexpr uint32_t DDR_ALIGN_BYTES = 0x1000;                       // 4 KiB 对齐
+constexpr uint32_t DDR_CMD_BASE = DDR_ADDR;
+constexpr uint32_t DDR_CMD_SIZE = 0x01000000;
+constexpr uint32_t DDR_WEIGHT_BASE = DDR_CMD_BASE + DDR_CMD_SIZE;
+constexpr uint32_t DDR_WEIGHT_SIZE = 0x3C000000;
+constexpr uint32_t DDR_KV_BASE = DDR_WEIGHT_BASE + DDR_WEIGHT_SIZE;
+constexpr uint32_t DDR_KV_SIZE = 0x03000000;
+constexpr uint32_t DDR_ACT_BASE = DDR_KV_BASE + DDR_KV_SIZE;
+constexpr uint32_t DDR_ACT_SIZE = DDR_SIZE - (DDR_ACT_BASE - DDR_ADDR);
+constexpr uint32_t DDR_ALIGN_BYTES = 0x1000;
 
 inline uint32_t alignUpDDR(uint64_t bytes) {
-  uint64_t aligned = (bytes + DDR_ALIGN_BYTES - 1) / DDR_ALIGN_BYTES * DDR_ALIGN_BYTES;
-  return static_cast<uint32_t>(aligned < DDR_ALIGN_BYTES ? DDR_ALIGN_BYTES : aligned);
+  uint64_t aligned =
+      (bytes + DDR_ALIGN_BYTES - 1) / DDR_ALIGN_BYTES * DDR_ALIGN_BYTES;
+  return static_cast<uint32_t>(aligned < DDR_ALIGN_BYTES ? DDR_ALIGN_BYTES
+                                                         : aligned);
 }
 
 static_assert(static_cast<uint64_t>(DDR_ADDR) + DDR_SIZE <= 0xFFFFFFFFull,
-              "The DDR range upper bound overflows uint32, so the "
-              "out-of-bounds check will wrap around.");
+              "DDR range upper bound overflows uint32.");
 static_assert(static_cast<uint64_t>(DDR_ACT_BASE) + DDR_ACT_SIZE ==
                   static_cast<uint64_t>(DDR_ADDR) + DDR_SIZE,
               "DDR static partitions must cover the full DDR range.");
+static_assert(UB_BASE + UB_SIZE == L0A_BASE,
+              "UB must be immediately followed by L0A.");
+static_assert(L0A_BASE + L0A_SIZE == L0B_BASE,
+              "L0A must be immediately followed by L0B.");
+static_assert(L0B_BASE + L0B_SIZE == L0C_BASE,
+              "L0B must be immediately followed by L0C.");
 
-constexpr size_t DTYPE_SIZE = 2;
+// ============================================================================
+// Basic enumerations (uint32_t backed, no bool in hardware structs)
+// ============================================================================
+enum class DType : uint32_t {
+  FP16 = 0,
+  BF16 = 1,
+  FP32 = 2,
+  INT8 = 3,
+};
 
-// Cycle Define
-constexpr uint32_t DMA_BYTES_PER_CYCLE = 32;
-constexpr uint32_t DMA_FIXED_OVERHEAD = 16;
-constexpr uint32_t DMA_BURST_BYTES = 16;
-constexpr uint32_t MAC_PER_CYCLE = 256;
-constexpr uint32_t ELEM_PER_CYCLE = 128;
-constexpr uint32_t SFU_ELEM_PER_CYCLE =
-    ELEM_PER_CYCLE / 4; // Special Function Unit，超越函数使用
-constexpr uint32_t ACT_FIXED_OVERHEAD = 8;
-constexpr uint32_t REDUCE_TREE_STEPS =
-    7; // = log2(ELEM_PER_CYCLE)，跨 lane 归约树深度（假设值）
-constexpr uint32_t ARGMAX_ELEM_PER_CYCLE =
-    ELEM_PER_CYCLE / 2; // ARGMAX 元素级要比较 + 选择（假设值）
+enum class EngineId : uint32_t {
+  DMA = 0,
+  MTE = 1,
+  CUBE = 2,
+  VEC = 3,
+};
 
+enum class ReduceKind : uint32_t {
+  MAX = 0,
+  SUM = 1,
+  SQUARE_SUM = 2,
+  ARGMAX = 3,
+};
+
+// 20 grouped opcodes (high nibble selects engine group)
 enum class OpCode : uint32_t {
-  DMA_LOAD,
-  DMA_STORE,
-  MATMUL,
-  ELEMENTWISE_ADD,
-  ELEMENTWISE_SUB,
-  ELEMENTWISE_MUL,
-  ELEMENTWISE_DIV,
-  ACT,
-  REDUCE,
-  SYNC
+  // Control (0x0x)
+  NOP = 0x00,
+  SYNC = 0x01,
+  SET_EVENT = 0x02,
+  WAIT_EVENT = 0x03,
+  HALT = 0x04,
+
+  // DMA (0x1x)
+  DMA_LOAD = 0x10,
+  DMA_STORE = 0x11,
+
+  // MTE / Fixpipe (0x2x)
+  MTE_LOAD = 0x20,
+  FIXPIPE_STORE = 0x21,
+
+  // Cube (0x3x)
+  MATMUL = 0x30,
+
+  // VU (0x4x)
+  ELEMENTWISE_ADD = 0x40,
+  ELEMENTWISE_SUB = 0x41,
+  ELEMENTWISE_MUL = 0x42,
+  ELEMENTWISE_DIV = 0x43,
+  RELU = 0x44,
+  EXP = 0x45,
+  RSQRT = 0x46,
+  RCP = 0x47,
+  REDUCE = 0x48,
+  CAST = 0x49,
 };
 
-enum class ActKind : uint32_t { RELU, EXP, RSQRT, SILU };
-enum class ReduceKind : uint32_t { MAX, SUM, SQUARE_SUM, ARGMAX };
+// ============================================================================
+// Instruction flags bit layout (+0x04, uint32_t)
+// ============================================================================
+constexpr uint32_t FLAGS_SRC_DTYPE_SHIFT = 0u;
+constexpr uint32_t FLAGS_SRC_DTYPE_MASK = 0x3u << FLAGS_SRC_DTYPE_SHIFT;
+constexpr uint32_t FLAGS_DST_DTYPE_SHIFT = 2u;
+constexpr uint32_t FLAGS_DST_DTYPE_MASK = 0x3u << FLAGS_DST_DTYPE_SHIFT;
+constexpr uint32_t FLAGS_BASE_REG_SHIFT = 4u;
+constexpr uint32_t FLAGS_BASE_REG_MASK = 0x7u << FLAGS_BASE_REG_SHIFT;
+constexpr uint32_t FLAGS_RSVD_7_MASK = 1u << 7;
+constexpr uint32_t FLAGS_OP_SHIFT = 8u;
+constexpr uint32_t FLAGS_OP_MASK = 0xFFu << FLAGS_OP_SHIFT;
+constexpr uint32_t FLAGS_RSVD_HI_MASK = 0xFFFF0000u;
 
-struct Instruction {
-  OpCode opcode;
-  uint32_t descPtr;
+// Per-instruction OP_FLAGS (bits [15:8])
+constexpr uint32_t MM_ACCUMULATE = 1u << 8;
+constexpr uint32_t MTE_TRANSPOSE_16X16 = 1u << 8;
+constexpr uint32_t FIXPIPE_BIAS_EN = 1u << 8;
+constexpr uint32_t FIXPIPE_RELU_EN = 1u << 9;
+constexpr uint32_t FIXPIPE_BIAS_FP32 = 1u << 10;
+constexpr uint32_t EWISE_IMM_EN = 1u << 8;
+
+constexpr uint32_t packFlags(DType srcDType, DType dstDType = DType::FP16,
+                             uint32_t baseRegId = 0u, uint32_t opFlags = 0u) {
+  return ((static_cast<uint32_t>(srcDType) & 0x3u) << FLAGS_SRC_DTYPE_SHIFT) |
+         ((static_cast<uint32_t>(dstDType) & 0x3u) << FLAGS_DST_DTYPE_SHIFT) |
+         ((baseRegId & 0x7u) << FLAGS_BASE_REG_SHIFT) |
+         (opFlags & FLAGS_OP_MASK);
+}
+
+constexpr DType getSrcDType(uint32_t flags) {
+  return static_cast<DType>((flags & FLAGS_SRC_DTYPE_MASK) >>
+                            FLAGS_SRC_DTYPE_SHIFT);
+}
+
+constexpr DType getDstDType(uint32_t flags) {
+  return static_cast<DType>((flags & FLAGS_DST_DTYPE_MASK) >>
+                            FLAGS_DST_DTYPE_SHIFT);
+}
+
+constexpr uint32_t getBaseRegId(uint32_t flags) {
+  return (flags & FLAGS_BASE_REG_MASK) >> FLAGS_BASE_REG_SHIFT;
+}
+
+constexpr uint32_t dtypeBytes(DType dt) {
+  return dt == DType::FP32 ? 4u : (dt == DType::INT8 ? 1u : 2u);
+}
+
+constexpr uint32_t opcodeGroup(OpCode op) {
+  return (static_cast<uint32_t>(op) >> 4) & 0xFu;
+}
+
+// ============================================================================
+// Fixed 32-byte instruction packet (8 x uint32_t, little-endian)
+// ============================================================================
+struct RawPayload {
+  uint32_t w[6];
 };
 
-struct DMAParam {
-  uint32_t sramAddr;
+struct DmaPayload {
+  uint32_t localAddr;
   uint32_t ddrAddr;
   uint32_t rows;
-  uint32_t cols;
+  uint32_t rowBytes;
   uint32_t srcStride;
   uint32_t dstStride;
 };
 
-struct MatmulParam {
+struct MteLoadPayload {
   uint32_t dstAddr;
-  uint32_t rhsAddr;
-  uint32_t lhsAddr;
-  uint32_t M;
-  uint32_t K;
-  uint32_t N;
-  uint32_t accumulate;
-  bool transA;
-  bool transB;
-};
-
-struct EwiseParam {
-  uint32_t dstAddr;
-  uint32_t rhsAddr;
-  uint32_t lhsAddr;
-  uint32_t rows;      // 输出行数
-  uint32_t cols;      // 输出行宽
-  uint32_t rhsBlk;    // rhs 的行内重复周期
-  uint32_t rhsStride; // rhs 每行前进多少元素（0 = 行广播）
-};
-
-struct ActParam {
-  uint32_t dstAddr;
-  uint32_t srcAddr;
-  uint32_t n; // 元素数
-  ActKind kind;
-  union {
-    uint32_t extra[4];
-  };
-};
-
-struct ReduceParam {
-  uint32_t dstAddr;
-  uint32_t idxAddr; // 索引，u32，[rows, 1]；只有 ARGMAX 用，其余 kind 必须为 0
   uint32_t srcAddr;
   uint32_t rows;
   uint32_t cols;
-  ReduceKind kind;
+  uint32_t srcStride;
+  uint32_t reserved;
 };
+
+struct FixpipePayload {
+  uint32_t dstAddr;
+  uint32_t srcAddr;
+  uint32_t biasAddr;
+  uint32_t rows;
+  uint32_t cols;
+  uint32_t dstStride;
+};
+
+struct MatmulPayload {
+  uint32_t dstAddr;
+  uint32_t lhsAddr;
+  uint32_t rhsAddr;
+  uint32_t M;
+  uint32_t N;
+  uint32_t K;
+};
+
+struct EwisePayload {
+  uint32_t dstAddr;
+  uint32_t lhsAddr;
+  uint32_t rhsOrImm;
+  uint16_t rows;
+  uint16_t cols;
+  uint16_t rhsBlk;
+  uint16_t rhsStride;
+  uint32_t reserved;
+};
+
+// Shared by RELU / EXP / RSQRT / RCP / CAST
+struct UnaryPayload {
+  uint32_t dstAddr;
+  uint32_t srcAddr;
+  uint32_t n;
+  uint32_t rsvd0;
+  uint32_t rsvd1;
+  uint32_t rsvd2;
+};
+
+struct ReducePayload {
+  uint32_t dstAddr;
+  uint32_t idxAddr;
+  uint32_t srcAddr;
+  uint32_t rows;
+  uint32_t cols;
+  uint32_t kind;
+};
+
+struct EventPayload {
+  uint32_t engine;
+  uint32_t eventId;
+  uint32_t rsvd[4];
+};
+
+struct alignas(32) Instruction {
+  uint32_t opcode; // +0x00
+  uint32_t flags;  // +0x04
+  union {
+    RawPayload raw;
+    DmaPayload dma;
+    MteLoadPayload mteLoad;
+    FixpipePayload fixpipe;
+    MatmulPayload matmul;
+    EwisePayload ewise;
+    UnaryPayload unary;
+    ReducePayload reduce;
+    EventPayload event;
+  };
+};
+
+// Layout locks (must mirror rtl/common/eclipse_pkg.sv bit-for-bit)
+static_assert(sizeof(Instruction) == INSN_BYTES,
+              "Instruction packet must be 32 bytes.");
+static_assert(alignof(Instruction) == INSN_BYTES,
+              "Instruction packet must be 32-byte aligned.");
+static_assert(std::is_standard_layout_v<Instruction>,
+              "Instruction must be standard-layout.");
+static_assert(std::is_trivially_copyable_v<Instruction>,
+              "Instruction must be trivially copyable.");
+static_assert(offsetof(Instruction, opcode) == 0, "opcode must be at +0x00.");
+static_assert(offsetof(Instruction, flags) == 4, "flags must be at +0x04.");
+static_assert(offsetof(Instruction, raw) == 8, "payload must start at +0x08.");
+
+static_assert(sizeof(RawPayload) == 24, "RawPayload must be 24 bytes.");
+static_assert(sizeof(DmaPayload) == 24, "DmaPayload must be 24 bytes.");
+static_assert(sizeof(MteLoadPayload) == 24, "MteLoadPayload must be 24 bytes.");
+static_assert(sizeof(FixpipePayload) == 24, "FixpipePayload must be 24 bytes.");
+static_assert(sizeof(MatmulPayload) == 24, "MatmulPayload must be 24 bytes.");
+static_assert(sizeof(EwisePayload) == 24, "EwisePayload must be 24 bytes.");
+static_assert(sizeof(UnaryPayload) == 24, "UnaryPayload must be 24 bytes.");
+static_assert(sizeof(ReducePayload) == 24, "ReducePayload must be 24 bytes.");
+static_assert(sizeof(EventPayload) == 24, "EventPayload must be 24 bytes.");
+
+static_assert(offsetof(DmaPayload, localAddr) == 0);
+static_assert(offsetof(DmaPayload, ddrAddr) == 4);
+static_assert(offsetof(DmaPayload, rows) == 8);
+static_assert(offsetof(DmaPayload, rowBytes) == 12);
+static_assert(offsetof(DmaPayload, srcStride) == 16);
+static_assert(offsetof(DmaPayload, dstStride) == 20);
+
+static_assert(offsetof(MteLoadPayload, dstAddr) == 0);
+static_assert(offsetof(MteLoadPayload, srcAddr) == 4);
+static_assert(offsetof(MteLoadPayload, rows) == 8);
+static_assert(offsetof(MteLoadPayload, cols) == 12);
+static_assert(offsetof(MteLoadPayload, srcStride) == 16);
+static_assert(offsetof(MteLoadPayload, reserved) == 20);
+
+static_assert(offsetof(FixpipePayload, dstAddr) == 0);
+static_assert(offsetof(FixpipePayload, srcAddr) == 4);
+static_assert(offsetof(FixpipePayload, biasAddr) == 8);
+static_assert(offsetof(FixpipePayload, rows) == 12);
+static_assert(offsetof(FixpipePayload, cols) == 16);
+static_assert(offsetof(FixpipePayload, dstStride) == 20);
+
+static_assert(offsetof(MatmulPayload, dstAddr) == 0);
+static_assert(offsetof(MatmulPayload, lhsAddr) == 4);
+static_assert(offsetof(MatmulPayload, rhsAddr) == 8);
+static_assert(offsetof(MatmulPayload, M) == 12);
+static_assert(offsetof(MatmulPayload, N) == 16);
+static_assert(offsetof(MatmulPayload, K) == 20);
+
+static_assert(offsetof(EwisePayload, dstAddr) == 0);
+static_assert(offsetof(EwisePayload, lhsAddr) == 4);
+static_assert(offsetof(EwisePayload, rhsOrImm) == 8);
+static_assert(offsetof(EwisePayload, rows) == 12);
+static_assert(offsetof(EwisePayload, cols) == 14);
+static_assert(offsetof(EwisePayload, rhsBlk) == 16);
+static_assert(offsetof(EwisePayload, rhsStride) == 18);
+static_assert(offsetof(EwisePayload, reserved) == 20);
+
+static_assert(offsetof(UnaryPayload, dstAddr) == 0);
+static_assert(offsetof(UnaryPayload, srcAddr) == 4);
+static_assert(offsetof(UnaryPayload, n) == 8);
+static_assert(offsetof(UnaryPayload, rsvd0) == 12);
+static_assert(offsetof(UnaryPayload, rsvd1) == 16);
+static_assert(offsetof(UnaryPayload, rsvd2) == 20);
+
+static_assert(offsetof(ReducePayload, dstAddr) == 0);
+static_assert(offsetof(ReducePayload, idxAddr) == 4);
+static_assert(offsetof(ReducePayload, srcAddr) == 8);
+static_assert(offsetof(ReducePayload, rows) == 12);
+static_assert(offsetof(ReducePayload, cols) == 16);
+static_assert(offsetof(ReducePayload, kind) == 20);
+
+static_assert(offsetof(EventPayload, engine) == 0);
+static_assert(offsetof(EventPayload, eventId) == 4);
+static_assert(offsetof(EventPayload, rsvd) == 8);
 
 } // namespace eclipse_runtime
 

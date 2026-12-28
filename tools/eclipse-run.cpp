@@ -1,12 +1,15 @@
-// eclipse-run: 读取 .easm，驱动 Simulator 对拍。
-// 用法: eclipse-run <input.easm> <out.raw> [in.raw ...]
+// eclipse-run: 加载 v0.3 .easm 并驱动事件驱动 Simulator 对拍。
+// 用法:
+//   eclipse-run <input.easm> <out.raw> [in.raw ...]
+//               [--load <ddr>:<path> ...] [--dump <ddr>:<bytes>:<path> ...]
+//               [--base <id>=<val> ...] [--no-overlap] [--sfu=lut] [--perf]
 
+#include "easm_loader.h"
 #include "simulator.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -14,75 +17,20 @@ using namespace eclipse_runtime;
 
 namespace {
 
-uint32_t hexVal(const std::string &s) {
-  return static_cast<uint32_t>(std::strtoul(s.c_str(), nullptr, 0));
-}
-
-long intVal(const std::string &s) { return std::strtol(s.c_str(), nullptr, 0); }
-
-/// 四条 elementwise 指令共用 EwiseParam，只有 opcode 不同。
-OpCode ewiseOpCode(const std::string &name) {
-  if (name == "ELEMENTWISE_SUB")
-    return OpCode::ELEMENTWISE_SUB;
-  if (name == "ELEMENTWISE_MUL")
-    return OpCode::ELEMENTWISE_MUL;
-  if (name == "ELEMENTWISE_DIV")
-    return OpCode::ELEMENTWISE_DIV;
-  return OpCode::ELEMENTWISE_ADD;
-}
-
-struct Insn {
-  std::string op;
-  std::map<std::string, std::string> fields;
+struct DumpSpec {
+  uint32_t ddr = 0;
+  uint32_t bytes = 0;
+  std::string path;
 };
 
-std::vector<Insn> parseEasm(const char *path) {
-  std::vector<Insn> insns;
-  FILE *fp = std::fopen(path, "r");
-  if (!fp) {
-    std::fprintf(stderr, "eclipse-run: cannot open '%s'\n", path);
-    std::exit(1);
-  }
-  char line[4096];
-  while (std::fgets(line, sizeof(line), fp)) {
-    std::string s(line);
-    s.erase(s.find_last_not_of(" \t\r\n") + 1);
-    if (s.empty() || s[0] == '#')
-      continue;
-    Insn insn;
-    size_t pos = 0;
-    while (pos < s.size()) {
-      while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t'))
-        ++pos;
-      size_t end = pos;
-      while (end < s.size() && s[end] != ' ' && s[end] != '\t')
-        ++end;
-      std::string tok = s.substr(pos, end - pos);
-      pos = end;
-      if (tok.empty())
-        continue;
-      if (insn.op.empty()) {
-        insn.op = tok;
-      } else {
-        size_t eq = tok.find('=');
-        if (eq != std::string::npos)
-          insn.fields[tok.substr(0, eq)] = tok.substr(eq + 1);
-      }
-    }
-    insns.push_back(insn);
-  }
-  std::fclose(fp);
-  return insns;
-}
-
-} // namespace
-
-/// 一条 DMA_STORE 的 DDR 地址与字节数；多输出的算子（如 argmax 的值+索引）
-/// 用它精确指定要 dump 哪几块，而不必依赖“最后一条 store”。
-struct DumpSpec {
-  uint32_t ddr;
-  uint32_t bytes;
+struct LoadSpec {
+  uint32_t ddr = 0;
   std::string path;
+};
+
+struct BaseSpec {
+  uint32_t id = 0;
+  uint32_t value = 0;
 };
 
 bool parseDumpSpec(const std::string &s, DumpSpec &spec) {
@@ -90,210 +38,220 @@ bool parseDumpSpec(const std::string &s, DumpSpec &spec) {
   size_t c2 = (c1 == std::string::npos) ? c1 : s.find(':', c1 + 1);
   if (c1 == std::string::npos || c2 == std::string::npos)
     return false;
-  spec.ddr = static_cast<uint32_t>(
-      std::strtoul(s.substr(0, c1).c_str(), nullptr, 0));
+  spec.ddr =
+      static_cast<uint32_t>(std::strtoul(s.substr(0, c1).c_str(), nullptr, 0));
   spec.bytes = static_cast<uint32_t>(
       std::strtoul(s.substr(c1 + 1, c2 - c1 - 1).c_str(), nullptr, 0));
   spec.path = s.substr(c2 + 1);
   return !spec.path.empty();
 }
 
-struct LoadSpec {
-  uint32_t ddr;
-  std::string path;
-};
-
 bool parseLoadSpec(const std::string &s, LoadSpec &spec) {
   size_t c1 = s.find(':');
   if (c1 == std::string::npos)
     return false;
-  spec.ddr = static_cast<uint32_t>(
-      std::strtoul(s.substr(0, c1).c_str(), nullptr, 0));
+  spec.ddr =
+      static_cast<uint32_t>(std::strtoul(s.substr(0, c1).c_str(), nullptr, 0));
   spec.path = s.substr(c1 + 1);
   return !spec.path.empty();
 }
 
+bool parseBaseSpec(const std::string &s, BaseSpec &spec) {
+  size_t eq = s.find('=');
+  if (eq == std::string::npos || eq == 0 || eq + 1 == s.size())
+    return false;
+  spec.id =
+      static_cast<uint32_t>(std::strtoul(s.substr(0, eq).c_str(), nullptr, 0));
+  spec.value =
+      static_cast<uint32_t>(std::strtoul(s.substr(eq + 1).c_str(), nullptr, 0));
+  return spec.id < NUM_BASE_REGS;
+}
+
+bool readAllBytes(const std::string &path, std::vector<uint8_t> &buf) {
+  FILE *fp = std::fopen(path.c_str(), "rb");
+  if (!fp)
+    return false;
+  std::fseek(fp, 0, SEEK_END);
+  long size = std::ftell(fp);
+  std::fseek(fp, 0, SEEK_SET);
+  if (size < 0) {
+    std::fclose(fp);
+    return false;
+  }
+  buf.resize(static_cast<size_t>(size));
+  if (size > 0 && std::fread(buf.data(), 1, static_cast<size_t>(size), fp) !=
+                      static_cast<size_t>(size)) {
+    std::fclose(fp);
+    return false;
+  }
+  std::fclose(fp);
+  return true;
+}
+
+bool writeAllBytes(const std::string &path, const void *data, size_t size) {
+  FILE *fp = std::fopen(path.c_str(), "wb");
+  if (!fp)
+    return false;
+  if (size > 0)
+    std::fwrite(data, 1, size, fp);
+  std::fclose(fp);
+  return true;
+}
+
+} // namespace
+
 int main(int argc, char **argv) {
   if (argc < 3) {
-    std::fprintf(stderr,
-                 "usage: eclipse-run <input.easm> <out.raw> [in.raw ...] "
-                 "[--load <ddr>:<path> ...] [--dump <ddr>:<bytes>:<path> ...]\n");
+    std::fprintf(
+        stderr,
+        "usage: eclipse-run <input.easm> <out.raw> [in.raw ...] "
+        "[--load <ddr>:<path> ...] [--dump <ddr>:<bytes>:<path> ...] "
+        "[--base <id>=<val> ...] [--no-overlap] [--sfu=lut] [--perf]\n");
     return 2;
   }
+
   const char *easmPath = argv[1];
   const char *outPath = argv[2];
 
   std::vector<std::string> inputs;
   std::vector<LoadSpec> loads;
   std::vector<DumpSpec> dumps;
+  std::vector<BaseSpec> bases;
+  SimConfig cfg{};
+  bool printPerf = false;
+
   for (int i = 3; i < argc; ++i) {
     if (std::strcmp(argv[i], "--load") == 0) {
-      if (i + 1 >= argc || !parseLoadSpec(argv[++i], loads.emplace_back())) {
+      LoadSpec spec;
+      if (i + 1 >= argc || !parseLoadSpec(argv[++i], spec)) {
         std::fprintf(stderr, "eclipse-run: bad --load, want <ddr>:<path>\n");
         return 2;
       }
-      continue;
-    }
-    if (std::strcmp(argv[i], "--dump") == 0) {
-      if (i + 1 >= argc || !parseDumpSpec(argv[++i], dumps.emplace_back())) {
+      loads.push_back(spec);
+    } else if (std::strcmp(argv[i], "--dump") == 0) {
+      DumpSpec spec;
+      if (i + 1 >= argc || !parseDumpSpec(argv[++i], spec)) {
         std::fprintf(stderr,
                      "eclipse-run: bad --dump, want <ddr>:<bytes>:<path>\n");
         return 2;
       }
-      continue;
+      dumps.push_back(spec);
+    } else if (std::strcmp(argv[i], "--base") == 0) {
+      BaseSpec spec;
+      if (i + 1 >= argc || !parseBaseSpec(argv[++i], spec)) {
+        std::fprintf(stderr, "eclipse-run: bad --base, want <0..7>=<val>\n");
+        return 2;
+      }
+      bases.push_back(spec);
+    } else if (std::strcmp(argv[i], "--no-overlap") == 0) {
+      cfg.noOverlap = 1u;
+    } else if (std::strcmp(argv[i], "--sfu=lut") == 0) {
+      cfg.sfuLut = 1u;
+    } else if (std::strcmp(argv[i], "--perf") == 0) {
+      printPerf = true;
+    } else {
+      inputs.emplace_back(argv[i]);
     }
-    inputs.emplace_back(argv[i]);
   }
 
-  std::vector<Insn> insns = parseEasm(easmPath);
-  Simulator sim;
+  std::vector<Instruction> insns;
+  std::string err;
+  if (!loadEasmFile(easmPath, insns, err)) {
+    std::fprintf(stderr, "eclipse-run: %s: %s\n", easmPath, err.c_str());
+    return 2;
+  }
+
+  Simulator sim(cfg);
+  for (const BaseSpec &b : bases)
+    sim.setBaseReg(b.id, b.value);
 
   for (const LoadSpec &spec : loads) {
-    FILE *fp = std::fopen(spec.path.c_str(), "rb");
-    if (!fp) {
+    std::vector<uint8_t> buf;
+    if (!readAllBytes(spec.path, buf)) {
       std::fprintf(stderr, "eclipse-run: cannot open '%s'\n",
                    spec.path.c_str());
       return 2;
     }
-    std::fseek(fp, 0, SEEK_END);
-    long size = std::ftell(fp);
-    std::fseek(fp, 0, SEEK_SET);
-    std::vector<uint8_t> buf(size);
-    if (size > 0)
-      std::fread(buf.data(), 1, size, fp);
-    std::fclose(fp);
     sim.writeDDR(spec.ddr, buf.data(), buf.size());
   }
 
-  // 与 EclipseAllocate 一致：顺序输入从 DDR_ACT_BASE 起按 4KB 对齐放置。
   uint32_t inputAddr = DDR_ACT_BASE;
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    FILE *fp = std::fopen(inputs[i].c_str(), "rb");
-    if (!fp) {
-      std::fprintf(stderr, "eclipse-run: cannot open '%s'\n",
-                   inputs[i].c_str());
+  for (const std::string &path : inputs) {
+    std::vector<uint8_t> buf;
+    if (!readAllBytes(path, buf)) {
+      std::fprintf(stderr, "eclipse-run: cannot open '%s'\n", path.c_str());
       return 2;
     }
-    std::fseek(fp, 0, SEEK_END);
-    long size = std::ftell(fp);
-    std::fseek(fp, 0, SEEK_SET);
-    std::vector<uint8_t> buf(size);
-    std::fread(buf.data(), 1, size, fp);
-    std::fclose(fp);
     sim.writeDDR(inputAddr, buf.data(), buf.size());
     inputAddr += alignUpDDR(static_cast<uint64_t>(buf.size()));
   }
 
   uint32_t outDdr = 0;
   uint32_t outBytes = 0;
+  for (const Instruction &insn : insns) {
+    sim.push(insn);
+    if (static_cast<OpCode>(insn.opcode) == OpCode::DMA_STORE) {
+      uint32_t baseId = getBaseRegId(insn.flags);
+      outDdr = insn.dma.ddrAddr + sim.baseReg(baseId);
+      outBytes = insn.dma.rows * insn.dma.rowBytes;
+    }
+  }
 
-  for (const Insn &insn : insns) {
-    const auto &f = insn.fields;
-    if (insn.op == "SYNC") {
-      sim.push(Instruction{OpCode::SYNC, 0});
-      continue;
-    }
-    const uint32_t descAddr = hexVal(f.at("desc"));
-    if (descAddr < DDR_CMD_BASE ||
-        descAddr + 64 > DDR_CMD_BASE + DDR_CMD_SIZE) {
-      std::fprintf(stderr,
-                   "eclipse-run: descriptor 0x%x out of cmd area [0x%x, 0x%x)\n",
-                   descAddr, DDR_CMD_BASE, DDR_CMD_BASE + DDR_CMD_SIZE);
-      return 2;
-    }
-
-    if (insn.op == "DMA_LOAD" || insn.op == "DMA_STORE") {
-      DMAParam desc{};
-      desc.sramAddr = hexVal(f.at("sram"));
-      desc.ddrAddr = hexVal(f.at("ddr"));
-      desc.rows = intVal(f.at("rows"));
-      desc.cols = intVal(f.at("cols"));
-      desc.srcStride = intVal(f.at("srcStride"));
-      desc.dstStride = intVal(f.at("dstStride"));
-      sim.writeDDR(descAddr, &desc, sizeof(desc));
-      sim.push(Instruction{insn.op == "DMA_LOAD" ? OpCode::DMA_LOAD
-                                                 : OpCode::DMA_STORE,
-                           descAddr});
-      if (insn.op == "DMA_STORE") {
-        outDdr = desc.ddrAddr;
-        outBytes = desc.rows * desc.cols * DTYPE_SIZE;
-      }
-    } else if (insn.op == "MATMUL") {
-      MatmulParam desc{};
-      desc.dstAddr = hexVal(f.at("dst"));
-      desc.rhsAddr = hexVal(f.at("rhs"));
-      desc.lhsAddr = hexVal(f.at("lhs"));
-      desc.M = intVal(f.at("M"));
-      desc.N = intVal(f.at("N"));
-      desc.K = intVal(f.at("K"));
-      desc.accumulate = intVal(f.at("acc"));
-      desc.transA = intVal(f.at("ta")) != 0;
-      desc.transB = intVal(f.at("tb")) != 0;
-      sim.writeDDR(descAddr, &desc, sizeof(desc));
-      sim.push(Instruction{OpCode::MATMUL, descAddr});
-    } else if (insn.op == "ELEMENTWISE_ADD" || insn.op == "ELEMENTWISE_SUB" ||
-               insn.op == "ELEMENTWISE_MUL" || insn.op == "ELEMENTWISE_DIV") {
-      EwiseParam desc{};
-      desc.dstAddr = hexVal(f.at("dst"));
-      desc.rhsAddr = hexVal(f.at("rhs"));
-      desc.lhsAddr = hexVal(f.at("lhs"));
-      desc.rows = intVal(f.at("rows"));
-      desc.cols = intVal(f.at("cols"));
-      desc.rhsBlk = intVal(f.at("blk"));
-      desc.rhsStride = intVal(f.at("stride"));
-      sim.writeDDR(descAddr, &desc, sizeof(desc));
-      sim.push(Instruction{ewiseOpCode(insn.op), descAddr});
-    } else if (insn.op == "ACT") {
-      ActParam desc{};
-      desc.dstAddr = hexVal(f.at("dst"));
-      desc.srcAddr = hexVal(f.at("src"));
-      desc.n = intVal(f.at("n"));
-      desc.kind = static_cast<ActKind>(intVal(f.at("kind")));
-      sim.writeDDR(descAddr, &desc, sizeof(desc));
-      sim.push(Instruction{OpCode::ACT, descAddr});
-    } else if (insn.op == "REDUCE") {
-      ReduceParam desc{};
-      desc.dstAddr = hexVal(f.at("dst"));
-      desc.srcAddr = hexVal(f.at("src"));
-      desc.rows = intVal(f.at("rows"));
-      desc.cols = intVal(f.at("cols"));
-      desc.kind = static_cast<ReduceKind>(intVal(f.at("kind")));
-      if (desc.kind == ReduceKind::ARGMAX)
-        desc.idxAddr = hexVal(f.at("idx"));
-      sim.writeDDR(descAddr, &desc, sizeof(desc));
-      sim.push(Instruction{OpCode::REDUCE, descAddr});
-    } else {
-      std::fprintf(stderr, "eclipse-run: unknown opcode '%s'\n",
-                   insn.op.c_str());
-      return 2;
-    }
+  // 把指令流本身也写入 DDR_CMD_BASE 供检查/对齐硬件模型
+  if (!insns.empty() && insns.size() * sizeof(Instruction) <= DDR_CMD_SIZE) {
+    sim.writeDDR(DDR_CMD_BASE, insns.data(),
+                 insns.size() * sizeof(Instruction));
   }
 
   sim.run();
 
+  const PerfCounters &p = sim.perf();
   std::printf("total cycle = %llu\n",
-              static_cast<unsigned long long>(sim.totalCycles()));
+              static_cast<unsigned long long>(p.perf_total_cycles));
+  if (printPerf) {
+    std::printf("perf_total_cycles = %llu\n",
+                static_cast<unsigned long long>(p.perf_total_cycles));
+    std::printf("perf_dma_busy_cycles = %llu\n",
+                static_cast<unsigned long long>(p.perf_dma_busy_cycles));
+    std::printf("perf_mte_busy_cycles = %llu\n",
+                static_cast<unsigned long long>(p.perf_mte_busy_cycles));
+    std::printf("perf_cube_busy_cycles = %llu\n",
+                static_cast<unsigned long long>(p.perf_cube_busy_cycles));
+    std::printf("perf_vec_busy_cycles = %llu\n",
+                static_cast<unsigned long long>(p.perf_vec_busy_cycles));
+    std::printf("perf_ub_bank_stall_cycles = %llu\n",
+                static_cast<unsigned long long>(p.perf_ub_bank_stall_cycles));
+    std::printf("perf_ddr_stall_cycles = %llu\n",
+                static_cast<unsigned long long>(p.perf_ddr_stall_cycles));
+    std::printf("perf_sync_stall_cycles = %llu\n",
+                static_cast<unsigned long long>(p.perf_sync_stall_cycles));
+    std::printf("perf_dma_bytes_useful = %llu\n",
+                static_cast<unsigned long long>(p.perf_dma_bytes_useful));
+    std::printf("perf_dma_bytes_burst = %llu\n",
+                static_cast<unsigned long long>(p.perf_dma_bytes_burst));
+    std::printf("perf_mac_active_ops = %llu\n",
+                static_cast<unsigned long long>(p.perf_mac_active_ops));
+    std::printf("perf_mac_total_slots = %llu\n",
+                static_cast<unsigned long long>(p.perf_mac_total_slots));
+  }
 
-  // --dump 显式指定多块输出；没有指定时退回“最后一条 DMA_STORE”。
   if (!dumps.empty()) {
     for (const DumpSpec &spec : dumps) {
-      FILE *fp = std::fopen(spec.path.c_str(), "wb");
-      if (!fp) {
+      std::vector<uint8_t> buf(spec.bytes);
+      sim.readDDR(spec.ddr, buf.data(), spec.bytes);
+      if (!writeAllBytes(spec.path, buf.data(), spec.bytes)) {
         std::fprintf(stderr, "eclipse-run: cannot open '%s'\n",
                      spec.path.c_str());
         return 2;
       }
-      std::fwrite(sim.cmodel().ddr(spec.ddr), 1, spec.bytes, fp);
-      std::fclose(fp);
     }
   } else if (outBytes > 0) {
-    FILE *fp = std::fopen(outPath, "wb");
-    if (!fp) {
+    std::vector<uint8_t> buf(outBytes);
+    sim.readDDR(outDdr, buf.data(), outBytes);
+    if (!writeAllBytes(outPath, buf.data(), outBytes)) {
       std::fprintf(stderr, "eclipse-run: cannot open '%s'\n", outPath);
       return 2;
     }
-    std::fwrite(sim.cmodel().ddr(outDdr), 1, outBytes, fp);
-    std::fclose(fp);
   }
   return 0;
 }

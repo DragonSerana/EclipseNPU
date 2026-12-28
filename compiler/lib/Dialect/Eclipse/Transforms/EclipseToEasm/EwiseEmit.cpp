@@ -9,6 +9,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdint>
+#include <cstring>
 
 using namespace mlir;
 
@@ -16,47 +17,58 @@ namespace mlir::eclipse {
 
 namespace {
 
-/// 四个 elementwise op 的 operand 约定一致（lhs, rhs, dst），只有 mnemonic
-/// 不同。
 template <typename EwiseOpTy>
-uint32_t emitEwise(StringRef mnemonic, EwiseOpTy ewiseOp,
-                   llvm::raw_ostream &fileOS, uint32_t descAddr) {
+void emitEwise(StringRef mnemonic, EwiseOpTy ewiseOp,
+               llvm::raw_ostream &fileOS) {
   Value dstValue = ewiseOp.getDst();
   Value lhsValue = ewiseOp.getLhs();
-  Value rhsValue = ewiseOp.getRhs();
-
-  uint32_t dst = dstValue.getDefiningOp<SramOp>().getAddr();
-  uint32_t lhs = lhsValue.getDefiningOp<SramOp>().getAddr();
-  uint32_t rhs = rhsValue.getDefiningOp<SramOp>().getAddr();
-
+  uint32_t dst = dstValue.getDefiningOp<BufOp>().getAddr();
+  uint32_t lhs = lhsValue.getDefiningOp<BufOp>().getAddr();
   auto dstType = mlir::cast<MemRefType>(dstValue.getType());
-  auto rhsType = mlir::cast<MemRefType>(rhsValue.getType());
-
   const uint32_t rows = static_cast<uint32_t>(dstType.getShape()[0]);
   const uint32_t cols = static_cast<uint32_t>(dstType.getShape()[1]);
+  const char *dt = dstType.getElementType().isF32() ? " dtype=fp32" : "";
+
+  if (auto imm = ewiseOp.getImm()) {
+    float f = imm->convertToFloat();
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    fileOS << llvm::formatv(
+        "{0,-15} dst={1:x} lhs={2:x} imm={3:x} rows={4:d} cols={5:d}{6}\n",
+        mnemonic, dst, lhs, bits, rows, cols, dt);
+    return;
+  }
+
+  Value rhsValue = ewiseOp.getRhs();
+  uint32_t rhs = rhsValue.getDefiningOp<BufOp>().getAddr();
+  auto rhsType = mlir::cast<MemRefType>(rhsValue.getType());
   const uint32_t blk = static_cast<uint32_t>(rhsType.getShape()[1]);
-  const uint32_t stride = (rhsType.getShape()[0] == 1) ? 0 : blk;
-
+  const uint32_t stride = (rhsType.getShape()[0] == 1) ? 0u : blk;
   fileOS << llvm::formatv(
-      "{0,-15} desc={1:x} dst={2:x} lhs={3:x} rhs={4:x} rows={5:d} "
-      "cols={6:d} blk={7:d} stride={8:d}\n",
-      mnemonic, descAddr, dst, lhs, rhs, rows, cols, blk, stride);
-
-  return descAddr + DESC_LEN;
+      "{0,-15} dst={1:x} lhs={2:x} rhs={3:x} rows={4:d} cols={5:d} "
+      "blk={6:d} stride={7:d}{8}\n",
+      mnemonic, dst, lhs, rhs, rows, cols, blk, stride, dt);
 }
 
 } // namespace
 
-uint32_t emitEwiseOp(Operation *op, llvm::raw_ostream &fileOS,
-                     uint32_t descAddr) {
-  if (auto ewiseOp = mlir::dyn_cast<EwiseAddOp>(op))
-    return emitEwise("ELEMENTWISE_ADD", ewiseOp, fileOS, descAddr);
-  if (auto ewiseOp = mlir::dyn_cast<EwiseSubOp>(op))
-    return emitEwise("ELEMENTWISE_SUB", ewiseOp, fileOS, descAddr);
-  if (auto ewiseOp = mlir::dyn_cast<EwiseMulOp>(op))
-    return emitEwise("ELEMENTWISE_MUL", ewiseOp, fileOS, descAddr);
-  if (auto ewiseOp = mlir::dyn_cast<EwiseDivOp>(op))
-    return emitEwise("ELEMENTWISE_DIV", ewiseOp, fileOS, descAddr);
+void emitEwiseOp(Operation *op, llvm::raw_ostream &fileOS) {
+  if (auto ewiseOp = mlir::dyn_cast<EwiseAddOp>(op)) {
+    emitEwise("ELEMENTWISE_ADD", ewiseOp, fileOS);
+    return;
+  }
+  if (auto ewiseOp = mlir::dyn_cast<EwiseSubOp>(op)) {
+    emitEwise("ELEMENTWISE_SUB", ewiseOp, fileOS);
+    return;
+  }
+  if (auto ewiseOp = mlir::dyn_cast<EwiseMulOp>(op)) {
+    emitEwise("ELEMENTWISE_MUL", ewiseOp, fileOS);
+    return;
+  }
+  if (auto ewiseOp = mlir::dyn_cast<EwiseDivOp>(op)) {
+    emitEwise("ELEMENTWISE_DIV", ewiseOp, fileOS);
+    return;
+  }
   llvm_unreachable("emitEwiseOp: not an elementwise op");
 }
 

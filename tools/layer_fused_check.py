@@ -73,7 +73,7 @@ def dma_stats(easm_path):
             cnt[op] += 1
             if op in ("DMA_LOAD", "DMA_STORE"):
                 kv = dict(t.split("=", 1) for t in p[1:] if "=" in t)
-                nbytes[op] += int(kv["rows"]) * int(kv["cols"]) * 2
+                nbytes[op] += int(kv["rows"]) * int(kv["rowBytes"])
     return cnt["DMA_LOAD"], nbytes["DMA_LOAD"], cnt["DMA_STORE"], nbytes["DMA_STORE"]
 
 

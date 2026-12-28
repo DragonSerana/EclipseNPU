@@ -3,6 +3,10 @@
 
 #include "dtype.h"
 #include "eclipse_isa.h"
+#include "sparse_ddr.h"
+
+#include <array>
+#include <cstdint>
 #include <vector>
 
 namespace eclipse_runtime {
@@ -10,53 +14,87 @@ namespace eclipse_runtime {
 /// 整数向上取整除法：ceil(a / b)
 inline uint64_t ceilDiv(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
 
-/// 对芯片的模拟：DDR/SRAM 内存模型 + 指令执行
-class CModel {
+/// 16×16 分形寻址公式（与 docs/spec/isa.md §5 严格一致）
+inline uint32_t fractalAddrL0A(uint32_t base, uint32_t m, uint32_t k,
+                               uint32_t K1) {
+  uint32_t m1 = m >> 4, m0 = m & 15u;
+  uint32_t k1 = k >> 4, k0 = k & 15u;
+  return base + 2u * (((m1 * K1 + k1) * 16u + k0) * 16u + m0);
+}
 
+inline uint32_t fractalAddrL0B(uint32_t base, uint32_t k, uint32_t n,
+                               uint32_t N1) {
+  uint32_t k1 = k >> 4, k0 = k & 15u;
+  uint32_t n1 = n >> 4, n0 = n & 15u;
+  return base + 2u * (((k1 * N1 + n1) * 16u + k0) * 16u + n0);
+}
+
+inline uint32_t fractalAddrL0C(uint32_t base, uint32_t m, uint32_t n,
+                               uint32_t N1) {
+  uint32_t m1 = m >> 4, m0 = m & 15u;
+  uint32_t n1 = n >> 4, n0 = n & 15u;
+  return base + 4u * (((m1 * N1 + n1) * 16u + m0) * 16u + n0);
+}
+
+/// EclipseNPU v0.3 纯功能模型（无时序，仅 UB / L0A / L0B / L0C 单通路）。
+class CModel {
 private:
-  std::vector<uint8_t> ddr_, sram_;
+  SparseDDR ddr_;
+  std::vector<uint8_t> ub_;
+  std::vector<uint8_t> l0a_;
+  std::vector<uint8_t> l0b_;
+  std::vector<uint8_t> l0c_;
+  std::array<uint32_t, NUM_BASE_REGS> baseRegs_{};
+  std::array<uint8_t, NUM_EVENTS> events_{};
+  uint32_t sfuLutMode_ = 0u;
+  uint32_t halted_ = 0u;
 
 public:
   CModel();
 
-  /// 执行一条指令
-  /// @param inst 指令（opcode + descPtr，descriptor 在 DDR 命令队列区）
+  void resetState();
+  void setSfuLutMode(bool enabled);
+  bool sfuLutMode() const { return sfuLutMode_ != 0u; }
+
+  /// Host 写基址寄存器（base[0] 硬连线恒为 0，写入忽略）
+  void setBaseReg(uint32_t id, uint32_t value);
+  uint32_t baseReg(uint32_t id) const;
+
+  uint8_t eventState(uint32_t id) const;
+  void setEventState(uint32_t id, uint8_t val);
+  bool halted() const { return halted_ != 0u; }
+  void setHalted(bool h) { halted_ = h ? 1u : 0u; }
+
+  /// 执行一条 32B 定长指令（纯功能语义，不含时序）
   void exec(const Instruction &inst);
 
-  /// 取 DDR 地址对应的字节指针
-  /// @param addr DDR 地址（DDR_ADDR 起的偏移）
-  /// @return 该地址的字节指针，越界时 assert
-  uint8_t *ddr(uint32_t addr);
+  // DDR 稀疏页访问
+  SparseDDR &ddr() { return ddr_; }
+  const SparseDDR &ddr() const { return ddr_; }
+  void readDDR(uint32_t addr, void *dst, size_t len) const;
+  void writeDDR(uint32_t addr, const void *src, size_t len);
 
-  /// const 版本，只读访问（computeCycles 等 const 成员使用）
-  /// @param addr DDR 地址（DDR_ADDR 起的偏移）
-  /// @return 该地址的字节指针，越界时 assert
-  const uint8_t *ddr(uint32_t addr) const;
+  // 片上存储字节指针（越界断言）
+  uint8_t *ub(uint32_t addr, size_t len = 1);
+  const uint8_t *ub(uint32_t addr, size_t len = 1) const;
+  uint8_t *l0a(uint32_t addr, size_t len = 1);
+  const uint8_t *l0a(uint32_t addr, size_t len = 1) const;
+  uint8_t *l0b(uint32_t addr, size_t len = 1);
+  const uint8_t *l0b(uint32_t addr, size_t len = 1) const;
+  uint8_t *l0c(uint32_t addr, size_t len = 1);
+  const uint8_t *l0c(uint32_t addr, size_t len = 1) const;
 
-  /// 取 SRAM 地址对应的字节指针
-  /// @param addr SRAM 地址（SRAM_ADDR 起的偏移）
-  /// @return 该地址的字节指针，越界时 assert
-  uint8_t *sram(uint32_t addr);
+  /// 根据 localAddr 自动分派到 UB / L0A / L0B（供 DMA_LOAD）
+  uint8_t *localWritePtr(uint32_t addr, size_t len);
 
-  /// const 版本，只读访问
-  /// @param addr SRAM 地址（SRAM_ADDR 起的偏移）
-  /// @return 该地址的字节指针，越界时 assert
-  const uint8_t *sram(uint32_t addr) const;
+  // 元素读写 helper（UB 内）
+  float readUBElem(uint32_t addr, DType dt) const;
+  void writeUBElem(uint32_t addr, DType dt, float v);
 
-  /// 从 SRAM 读一个 fp16 元素并解码为 float
-  /// @param addr 元素字节地址（含偏移）
-  /// @return 解码后的 fp32 值
-  float readFP16(uint32_t addr) const;
-
-  /// 把 float 舍入（RNE）为 fp16 写入 SRAM
-  /// @param addr 元素字节地址（含偏移）
-  /// @param v 要写入的值
-  void writeFP16(uint32_t addr, float v);
-
-  /// 估算一条指令的执行周期数
-  /// @param inst 指令
-  /// @return 周期数
-  uint64_t computeCycles(const Instruction &inst) const;
+  // SFU 64-entry LUT 近似原语（供 --sfu=lut 与单测复用）
+  static float expLut(float x);
+  static float rsqrtLut(float x);
+  static float rcpLut(float x);
 };
 
 } // namespace eclipse_runtime

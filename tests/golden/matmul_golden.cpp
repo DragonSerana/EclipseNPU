@@ -1,3 +1,4 @@
+#include "easm_loader.h"
 #include "simulator.h"
 
 #include <cstdint>
@@ -7,84 +8,88 @@
 
 using namespace eclipse_runtime;
 
-static constexpr uint32_t CMD_BASE = DDR_ADDR + 0x100;
-static constexpr uint32_t DESC_STRIDE = 0x40;
+static constexpr uint32_t A_UB = UB_BASE + 0x0000;
+static constexpr uint32_t B_UB = UB_BASE + 0x4000;
+static constexpr uint32_t C_UB = UB_BASE + 0x8000;
 
-static uint32_t nextDescAddr() {
-  static uint32_t slot = 0;
-  return CMD_BASE + slot++ * DESC_STRIDE;
-}
-
-static constexpr uint32_t A_SRAM = SRAM_ADDR + 0x0;
-static constexpr uint32_t B_SRAM = SRAM_ADDR + 128 * 128 * DTYPE_SIZE;
-static constexpr uint32_t C_SRAM = SRAM_ADDR + 128 * 128 * DTYPE_SIZE * 2;
+static constexpr uint32_t A_L0A = L0A_BASE + 0x0000;
+static constexpr uint32_t B_L0B = L0B_BASE + 0x0000;
+static constexpr uint32_t C_L0C = L0C_BASE + 0x0000;
 
 static constexpr uint32_t A_DDR = DDR_ACT_BASE;
 static constexpr uint32_t B_DDR = DDR_ACT_BASE + 0x8000;
 static constexpr uint32_t C_DDR = DDR_ACT_BASE + 0x10000;
 
-static void pushDmaLoad(Simulator &sim, uint32_t sramAddr, uint32_t ddrAddr,
-                        uint32_t cow, uint32_t col, uint32_t srcStride,
-                        uint32_t dstStride) {
-  DMAParam desc{};
-  desc.sramAddr = sramAddr;
-  desc.ddrAddr = ddrAddr;
-  desc.rows = cow;
-  desc.cols = col;
-  desc.srcStride = srcStride;
-  desc.dstStride = dstStride;
-  const uint32_t descAddr = nextDescAddr();
-  sim.writeDDR(descAddr, &desc, sizeof(desc));
-  sim.push(Instruction{OpCode::DMA_LOAD, descAddr});
+static Instruction makeSync() {
+  Instruction inst{};
+  inst.opcode = static_cast<uint32_t>(OpCode::SYNC);
+  return inst;
 }
 
-// 不切分的版本
-static void pushMatmulBlock(Simulator &sim, uint32_t accumulate) {
-  MatmulParam desc{};
-  desc.dstAddr = C_SRAM;
-  desc.lhsAddr = A_SRAM;
-  desc.rhsAddr = B_SRAM;
-  desc.accumulate = accumulate;
-  desc.K = 128;
-  desc.M = 128;
-  desc.N = 128;
-  const uint32_t descAddr = nextDescAddr();
-  sim.writeDDR(descAddr, &desc, sizeof(desc));
-  sim.push(Instruction{OpCode::MATMUL, descAddr});
+static Instruction makeHalt() {
+  Instruction inst{};
+  inst.opcode = static_cast<uint32_t>(OpCode::HALT);
+  return inst;
 }
 
-static void pushMatmulBlockTile(Simulator &sim, uint32_t accumulate,
-                                uint32_t K) {
-  MatmulParam desc{};
-  desc.dstAddr = C_SRAM;
-  desc.lhsAddr = A_SRAM;
-  desc.rhsAddr = B_SRAM;
-  desc.accumulate = accumulate;
-  desc.K = K;
-  desc.M = 128;
-  desc.N = 128;
-  const uint32_t descAddr = nextDescAddr();
-  sim.writeDDR(descAddr, &desc, sizeof(desc));
-  sim.push(Instruction{OpCode::MATMUL, descAddr});
+static Instruction makeDma(OpCode op, uint32_t local, uint32_t ddr,
+                           uint32_t rows, uint32_t rowBytes, uint32_t srcStride,
+                           uint32_t dstStride) {
+  Instruction inst{};
+  inst.opcode = static_cast<uint32_t>(op);
+  inst.flags = packFlags(DType::FP16, DType::FP16, 0u, 0u);
+  inst.dma.localAddr = local;
+  inst.dma.ddrAddr = ddr;
+  inst.dma.rows = rows;
+  inst.dma.rowBytes = rowBytes;
+  inst.dma.srcStride = srcStride;
+  inst.dma.dstStride = dstStride;
+  return inst;
 }
 
-static void pushDmaStore(Simulator &sim, uint32_t sramAddr, uint32_t ddrAddr) {
-  DMAParam desc{};
-  desc.sramAddr = sramAddr;
-  desc.ddrAddr = ddrAddr;
-  desc.rows = 128;
-  desc.cols = 128;
-  // 这里因为DDR和SRAM都是packed,所以srcStride/dstStride都一样
-  desc.srcStride = 128 * DTYPE_SIZE;
-  desc.dstStride = desc.srcStride;
-  const uint32_t descAddr = nextDescAddr();
-  sim.writeDDR(descAddr, &desc, sizeof(desc));
-  sim.push(Instruction{OpCode::DMA_STORE, descAddr});
+static Instruction makeMteLoad(uint32_t dst, uint32_t src, uint32_t rows,
+                               uint32_t cols, uint32_t srcStride) {
+  Instruction inst{};
+  inst.opcode = static_cast<uint32_t>(OpCode::MTE_LOAD);
+  inst.flags = packFlags(DType::FP16, DType::FP16, 0u, 0u);
+  inst.mteLoad.dstAddr = dst;
+  inst.mteLoad.srcAddr = src;
+  inst.mteLoad.rows = rows;
+  inst.mteLoad.cols = cols;
+  inst.mteLoad.srcStride = srcStride;
+  return inst;
+}
+
+static Instruction makeFixpipeStore(uint32_t dst, uint32_t src, uint32_t rows,
+                                    uint32_t cols, uint32_t dstStride) {
+  Instruction inst{};
+  inst.opcode = static_cast<uint32_t>(OpCode::FIXPIPE_STORE);
+  inst.flags = packFlags(DType::FP32, DType::FP16, 0u, 0u);
+  inst.fixpipe.dstAddr = dst;
+  inst.fixpipe.srcAddr = src;
+  inst.fixpipe.rows = rows;
+  inst.fixpipe.cols = cols;
+  inst.fixpipe.dstStride = dstStride;
+  return inst;
+}
+
+static Instruction makeMatmul(uint32_t dst, uint32_t lhs, uint32_t rhs,
+                              uint32_t M, uint32_t N, uint32_t K, bool acc) {
+  Instruction inst{};
+  inst.opcode = static_cast<uint32_t>(OpCode::MATMUL);
+  inst.flags =
+      packFlags(DType::FP16, DType::FP16, 0u, acc ? MM_ACCUMULATE : 0u);
+  inst.matmul.dstAddr = dst;
+  inst.matmul.lhsAddr = lhs;
+  inst.matmul.rhsAddr = rhs;
+  inst.matmul.M = M;
+  inst.matmul.N = N;
+  inst.matmul.K = K;
+  return inst;
 }
 
 static std::vector<uint8_t> readFile(const char *path) {
   FILE *fp = std::fopen(path, "rb");
-  std::vector<uint8_t> data;
   if (!fp) {
     std::fprintf(stderr, "failed to open %s\n", path);
     std::exit(1);
@@ -92,91 +97,14 @@ static std::vector<uint8_t> readFile(const char *path) {
   std::fseek(fp, 0, SEEK_END);
   const long size = std::ftell(fp);
   std::fseek(fp, 0, SEEK_SET);
-  data.resize(size);
-  std::fread(data.data(), 1, size, fp);
-  std::fclose(fp);
-  return data;
-}
-
-static const char *opcodeName(OpCode opcode) {
-  switch (opcode) {
-  case OpCode::DMA_LOAD:
-    return "DMA_LOAD";
-  case OpCode::DMA_STORE:
-    return "DMA_STORE";
-  case OpCode::MATMUL:
-    return "MATMUL";
-  case OpCode::ELEMENTWISE_ADD:
-    return "ELEMENTWISE_ADD";
-  case OpCode::ACT:
-    return "ACT";
-  case OpCode::SYNC:
-    return "SYNC";
-  }
-  return "UNKNOWN";
-}
-
-static void dumpTrace(const Simulator &sim, const char *path) {
-  FILE *fp = std::fopen(path, "w");
-  if (!fp) {
-    std::fprintf(stderr, "failed to open trace file %s\n", path);
+  std::vector<uint8_t> data(static_cast<size_t>(size));
+  if (size > 0 && std::fread(data.data(), 1, static_cast<size_t>(size), fp) !=
+                      static_cast<size_t>(size)) {
+    std::fclose(fp);
     std::exit(1);
   }
-
-  for (const auto &e : sim.cycleLog()) {
-    const Instruction &inst = e.inst;
-    switch (inst.opcode) {
-    case OpCode::DMA_LOAD:
-    case OpCode::DMA_STORE: {
-      const auto *desc =
-          reinterpret_cast<const DMAParam *>(sim.cmodel().ddr(inst.descPtr));
-      std::fprintf(fp,
-                   "%-15s desc=0x%08x sram=0x%08x ddr=0x%08x rows=%u cols=%u "
-                   "srcStride=%u dstStride=%u\n",
-                   opcodeName(inst.opcode), inst.descPtr, desc->sramAddr,
-                   desc->ddrAddr, desc->rows, desc->cols, desc->srcStride,
-                   desc->dstStride);
-      break;
-    }
-    case OpCode::MATMUL: {
-      const auto *desc =
-          reinterpret_cast<const MatmulParam *>(sim.cmodel().ddr(inst.descPtr));
-      std::fprintf(
-          fp,
-          "MATMUL         desc=0x%08x dst=0x%08x lhs=0x%08x rhs=0x%08x "
-          "M=%u N=%u K=%u acc=%u\n",
-          inst.descPtr, desc->dstAddr, desc->lhsAddr, desc->rhsAddr, desc->M,
-          desc->N, desc->K, desc->accumulate);
-      break;
-    }
-    case OpCode::ELEMENTWISE_ADD: {
-      const auto *desc =
-          reinterpret_cast<const EwiseParam *>(sim.cmodel().ddr(inst.descPtr));
-      std::fprintf(
-          fp,
-          "ELEMENTWISE_ADD desc=0x%08x dst=0x%08x lhs=0x%08x rhs=0x%08x "
-          "rows=%u cols=%u blk=%u stride=%u\n",
-          inst.descPtr, desc->dstAddr, desc->lhsAddr, desc->rhsAddr, desc->rows,
-          desc->cols, desc->rhsBlk, desc->rhsStride);
-      break;
-    }
-    case OpCode::ACT: {
-      const auto *desc =
-          reinterpret_cast<const ActParam *>(sim.cmodel().ddr(inst.descPtr));
-      std::fprintf(fp,
-                   "ACT            desc=0x%08x dst=0x%08x src=0x%08x n=%u "
-                   "kind=%u\n",
-                   inst.descPtr, desc->dstAddr, desc->srcAddr, desc->n,
-                   static_cast<unsigned>(desc->kind));
-      break;
-    }
-    case OpCode::SYNC:
-      std::fprintf(fp, "SYNC\n");
-      break;
-    }
-  }
-
   std::fclose(fp);
+  return data;
 }
 
 int main(int argc, char **argv) {
@@ -193,33 +121,49 @@ int main(int argc, char **argv) {
   Simulator sim;
   sim.writeDDR(A_DDR, aBytes.data(), aBytes.size());
   sim.writeDDR(B_DDR, bBytes.data(), bBytes.size());
-  int tile = 8;
-  for (int i = 0; i < tile; i++) {
-    pushDmaLoad(sim, A_SRAM, A_DDR + i * 128 / tile * DTYPE_SIZE, 128,
-                128 / tile, 128 * DTYPE_SIZE, 128 / tile * DTYPE_SIZE);
-    pushDmaLoad(sim, B_SRAM, B_DDR + i * 128 / tile * 128 * DTYPE_SIZE,
-                128 / tile, 128, 128 * DTYPE_SIZE, 128 * DTYPE_SIZE);
-    sim.push(Instruction{OpCode::SYNC, 0});
-    pushMatmulBlockTile(sim, (i == 0) ? 0 : 1, 128 / tile);
-    sim.push(Instruction{OpCode::SYNC, 0});
+
+  std::vector<Instruction> prog;
+  constexpr uint32_t tile = 8;
+  constexpr uint32_t tk = 128 / tile; // 16
+  for (uint32_t i = 0; i < tile; ++i) {
+    prog.push_back(makeDma(OpCode::DMA_LOAD, A_UB, A_DDR + i * tk * 2u, 128,
+                           tk * 2u, 128 * 2u, tk * 2u));
+    prog.push_back(makeDma(OpCode::DMA_LOAD, B_UB, B_DDR + i * tk * 128 * 2u,
+                           tk, 128 * 2u, 128 * 2u, 128 * 2u));
+    prog.push_back(makeSync());
+    prog.push_back(makeMteLoad(A_L0A, A_UB, 128, tk, tk * 2u));
+    prog.push_back(makeMteLoad(B_L0B, B_UB, tk, 128, 128 * 2u));
+    prog.push_back(makeSync());
+    prog.push_back(makeMatmul(C_L0C, A_L0A, B_L0B, 128, 128, tk, i != 0));
+    prog.push_back(makeSync());
   }
-  sim.push(Instruction{OpCode::SYNC, 0});
-  pushDmaStore(sim, C_SRAM, C_DDR);
+  prog.push_back(makeFixpipeStore(C_UB, C_L0C, 128, 128, 128 * 2u));
+  prog.push_back(makeSync());
+  prog.push_back(
+      makeDma(OpCode::DMA_STORE, C_UB, C_DDR, 128, 128 * 2u, 256u, 256u));
+  prog.push_back(makeSync());
+  prog.push_back(makeHalt());
 
+  for (const Instruction &inst : prog)
+    sim.push(inst);
   sim.run();
-  dumpTrace(sim, tracePath);
 
+  FILE *tfp = std::fopen(tracePath, "w");
+  if (!tfp) {
+    std::fprintf(stderr, "failed to open trace file %s\n", tracePath);
+    return 1;
+  }
+  std::string easm = formatEasm(prog);
+  std::fwrite(easm.data(), 1, easm.size(), tfp);
+  std::fclose(tfp);
+
+  std::vector<uint8_t> cBytes(128 * 128 * 2);
+  sim.readDDR(C_DDR, cBytes.data(), cBytes.size());
   FILE *fp = std::fopen(argv[3], "wb");
-  std::fwrite(sim.cmodel().sram(C_SRAM), 1, 128 * 128 * DTYPE_SIZE, fp);
+  std::fwrite(cBytes.data(), 1, cBytes.size(), fp);
   std::fclose(fp);
 
-  for (int i = 0; i < 4; i++)
-    std::printf("C[0][%d] = %f\n", i,
-                sim.cmodel().readFP16(C_SRAM + i * DTYPE_SIZE));
-  for (const auto &e : sim.cycleLog())
-    std::printf("op=%d cycles=%llu\n", static_cast<int>(e.inst.opcode),
-                static_cast<unsigned long long>(e.cycles));
-  std::printf("total = %llu\n",
+  std::printf("total cycle = %llu\n",
               static_cast<unsigned long long>(sim.totalCycles()));
   return 0;
 }

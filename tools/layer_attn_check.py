@@ -184,7 +184,7 @@ def parse_stores(easm):
                 continue
             fields = dict(t.split("=", 1) for t in line.split() if "=" in t)
             stores.append((int(fields["ddr"], 16),
-                           int(fields["rows"]) * int(fields["cols"]) * 2))
+                           int(fields["rows"]) * int(fields["rowBytes"])))
     return stores
 
 

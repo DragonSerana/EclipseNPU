@@ -1,6 +1,6 @@
 // RUN: %not %eclipse-opt %s > %t 2>&1
 // RUN: %FileCheck %s < %t
-// CHECK: error: 'eclipse.dma_store' op src (SRAM) must be packed
+// CHECK: error: 'eclipse.dma_store' op src (UB) must be packed
 
 module {
   func.func @bad(%src: memref<4x4xf16, strided<[8, 1]>, 0>,

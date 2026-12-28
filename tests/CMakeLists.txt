@@ -1,3 +1,21 @@
+add_executable(test_easm_loader unit/test_easm_loader.cpp)
+target_link_libraries(test_easm_loader PRIVATE EclipseEasm)
+
+add_custom_target(check-easm
+  COMMAND $<TARGET_FILE:test_easm_loader>
+  DEPENDS test_easm_loader
+  USES_TERMINAL
+)
+
+add_executable(test_v03_sim unit/test_v03_sim.cpp)
+target_link_libraries(test_v03_sim PRIVATE EclipseRuntime)
+
+add_custom_target(check-sim
+  COMMAND $<TARGET_FILE:test_v03_sim>
+  DEPENDS test_v03_sim
+  USES_TERMINAL
+)
+
 add_executable(matmul_golden golden/matmul_golden.cpp)
 target_link_libraries(matmul_golden PRIVATE EclipseRuntime)
 

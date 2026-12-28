@@ -2,25 +2,28 @@
 // RUN: %eclipse-opt %s --one-shot-bufferize="bufferize-function-boundaries" --convert-linalg-to-eclipse --eclipse-elide-copies --canonicalize --eclipse-allocate=layout=bump --eclipse-to-easm=output-easm=%t.easm
 // RUN: cat %t.easm | %FileCheck %s --check-prefix=EASM
 
-// attention 的 8 条指令链：QK^T -> +mask -> rowmax -> 减 -> exp -> rowsum -> 除 -> PV。
-// QK^T 用 transB（K 按 [seq,d] 存，不物理转置）；两条广播都是 blk=1/stride=1 的列广播。
-// IR: eclipse.matmul {{.*}}transB = true
+// attention v0.3 链路：QK^T (mte_load transpose) -> matmul(L0) -> fixpipe_store -> +mask -> softmax -> PV。
+// IR: eclipse.mte_load {{.*}}transpose = true
+// IR: eclipse.matmul {{.*}}accumulate = false}
+// IR: eclipse.fixpipe_store
 // IR: eclipse.elementwise_add
 // IR: eclipse.reduce {{.*}}kind = max
 // IR: eclipse.elementwise_sub
-// IR: eclipse.act {{.*}}kind = exp
+// IR: eclipse.exp
 // IR: eclipse.reduce {{.*}}kind = sum
 // IR: eclipse.elementwise_div
 // IR: eclipse.matmul {{.*}}accumulate = false}
-// EASM: MATMUL {{.*}}tb=1
+// EASM: MTE_LOAD {{.*}}trans=1
+// EASM: MATMUL {{.*}}M=32 N=32 K=16 acc=0
+// EASM: FIXPIPE_STORE
 // EASM: ELEMENTWISE_ADD {{.*}}blk=32 stride=32
-// EASM: REDUCE {{.*}}kind=0
+// EASM: REDUCE {{.*}}kind=MAX
 // EASM: ELEMENTWISE_SUB {{.*}}blk=1 stride=1
-// EASM: ACT {{.*}}kind=1
-// EASM: REDUCE {{.*}}kind=1
+// EASM: EXP
+// EASM: REDUCE {{.*}}kind=SUM
 // EASM: ELEMENTWISE_DIV {{.*}}blk=1 stride=1
-// EASM: MATMUL {{.*}}tb=0
-// EASM: DMA_STORE {{.*}}rows=32 cols=16
+// EASM: MATMUL {{.*}}M=32 N=16 K=32 acc=0
+// EASM: DMA_STORE {{.*}}rows=32 rowBytes=32
 
 #in2d     = affine_map<(d0, d1) -> (d0, d1)>
 #redcol   = affine_map<(d0, d1) -> (d0, 0)>

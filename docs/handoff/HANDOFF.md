@@ -47,11 +47,15 @@
 
 ---
 
-## 3. 下一步（`roadmap.md` 阶段 2：干净切到 ISA v0.3，2.1 已完成）
+## 3. 下一步（`roadmap.md` 阶段 2 已全部完成 → 进入阶段 3 RTL 实现）
 
-- **已完成（2.1）**：已打 `git tag v0.2-qwen-e2e` 存档阶段 1；纯净 **ISA v0.3 定长 32B 完整编码表**（20 条分组 opcode 含 `NOP/HALT`、一元操作拆为独立 `RELU / EXP / RSQRT / RCP`、`uint32_t flags` 禁 `bool`、2-bit `SRC/DST_DTYPE`、`base[0..7]` 发射拍锁存、16×16 分形寻址、转置唯一归属 `MTE_LOAD`、`FIXPIPE_STORE` 融合 `bias/ReLU`、`EWISE` 16-bit 维度 + 立即数、`REDUCE` 32-bit 维度、`.easm` 去 `desc=` 新语法）已冻结写入 `docs/spec/isa.md`，并同步对齐 `hardware.md` / `accuracy.md`。
-- **下一任务（2.2）**：更新 `runtime/include/eclipse_isa.h`（32B 结构体 + 全字段 `static_assert`）与 `rtl/common/eclipse_pkg.sv` 逐位镜像，并把 `.easm` 解析与 32B 打包从 `tools/eclipse-run.cpp` 抽到 `runtime/`（`easm_loader`）配齐往返编解码单测；
-- **后续（2.3 → 2.7）**：2.3 稀疏按页 DDR 模型 + Verilator/Yosys 脚手架与 `check-rtl` → 2.4 重写干净 CModel 功能层 → 2.5 重写事件驱动时序层 + `eclipse-run` + `hazard_check.py` → 2.6 编译器基础迁移到 v0.3（保守 `SYNC`、L0 ≤ 64KB 分块、`SILU` 拆 VU 原语）→ 2.7 全量测试迁移与 Qwen 单层 Baseline 体检。
+- **已完成（阶段 2：2.1–2.7 全部 PASS）**：
+  - **2.1–2.2**：冻结纯净 **ISA v0.3 定长 32B 编码**（20 条分组 opcode，`ACT` 拆为 `RELU/EXP/RSQRT/RCP`）、共享头 `eclipse_isa.h` / `eclipse_pkg.sv` 逐位镜像、`EclipseEasm` 公共加载库与 `check-easm`。
+  - **2.3**：稀疏 4KB 页 `SparseDDR` + 周期级 `DdrModel` + `CosimBridge` + `scripts/yosys_check.sh` + `check-rtl`（注：本机 Yosys 0.52 不支持 `import pkg::*;`，RTL 文件需用 `eclipse_pkg::` 前缀）。
+  - **2.4–2.5**：干净 v0.3 `CModel`（`UB/L0A/L0B/L0C`、`base[0..7]`、`e0..e7`、16×16 分形/转置、`FIXPIPE`、`VU` fp16/fp32 + `CAST` + `IMM` + `--sfu=lut`）+ 事件驱动时序层（`--no-overlap`、`--perf` 全部 12 项 `perf_*`）+ 重构 `eclipse-run` + 升级 `hazard_check.py`（`check-sim` PASS）。
+  - **2.6**：`EclipseDialect` 升级为 `0=UB, 1=DDR, 2=L0A, 3=L0B, 4=L0C` 与 `eclipse.buf`（`act` 拆 `relu/exp/rsqrt/rcp`，新增 `mte_load/fixpipe_store/cast/set_event/wait_event`）；`MatmulLowering` 走纯 L0 单通路（L0 各 ≤ 64KB）；`SILU` 在 UB 内 `CAST` fp32 拆解；`EclipseAllocate` 升级 4 独立 free-list；`EclipseToEasm` 纯 v0.3 `.easm`（`eclipse-opt` 0 warning）。
+  - **2.7**：全量测试通过：`check-easm` / `check-rtl` / `check-sim` / `check-eclipse`（30/30）/ `check-golden` / `check-accuracy`（34/34）/ `check-layer` / `check-layer-fused` 全绿；`--sfu=lut` 关键 e2e 与单层全 PASS；Baseline 体检报告见 `docs/notes/cycle-report-v0.3-baseline.md`（prefill 7,607,093 拍、decode1/2 7,585,404 拍，DMA 占 66%、保守 `SYNC` 吃掉并发）。
+- **下一步（阶段 3）**：按 `docs/spec/hardware.md` §5 从底往上逐模块实现纯净单通路 SystemVerilog RTL 并与 CModel 对拍（每次一个小模块）。
 
 ---
 

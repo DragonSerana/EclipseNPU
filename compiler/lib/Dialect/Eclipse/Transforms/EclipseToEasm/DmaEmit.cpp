@@ -6,12 +6,8 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
-#include "mlir/Support/LLVM.h"
-#include "runtime/include/eclipse_isa.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/raw_ostream.h"
@@ -23,8 +19,6 @@ namespace mlir::eclipse {
 
 namespace {
 
-/// 取 DMA 源/目的在 DDR 里的物理地址：既可能是函数实参（带 eclipse.ddr_addr
-/// 属性），也可能是带该属性的 alloc。
 uint32_t ddrBaseAddr(Value base) {
   if (auto blockArg = mlir::dyn_cast<BlockArgument>(base)) {
     auto funcOp =
@@ -40,10 +34,6 @@ uint32_t ddrBaseAddr(Value base) {
   return 0;
 }
 
-/// 一条 DMA 涉及的 DDR 视图：根基址 + 线性元素偏移 + 2D tile 几何。
-/// 支持任意嵌套的 cast / memory_space_cast / subview 链（rank-reduced subview、memref 形态的
-/// kernel、写进 KV cache 切片都靠它）。静态 stride 优先用类型里的；动态 stride（bufferize 出来的
-/// 函数实参）按 packed 行主序兜底。
 struct DdrView {
   bool ok = false;
   uint32_t base = 0;
@@ -61,7 +51,6 @@ int64_t packedStride(ArrayRef<int64_t> shape, int64_t dim) {
   return s;
 }
 
-/// 类型里带的全是静态 stride 时返回 true（identity / 静态 strided 都算）。
 bool hasStaticStrides(MemRefType type, SmallVectorImpl<int64_t> &strides) {
   if (!type.hasStaticShape())
     return false;
@@ -76,7 +65,6 @@ bool hasStaticStrides(MemRefType type, SmallVectorImpl<int64_t> &strides) {
   return true;
 }
 
-/// 动态 stride 的退化路径：按 packed 行主序推（老行为）。
 void packedStridesOf(MemRefType type, SmallVectorImpl<int64_t> &strides) {
   strides.clear();
   for (size_t i = 0; i < type.getRank(); ++i)
@@ -85,8 +73,6 @@ void packedStridesOf(MemRefType type, SmallVectorImpl<int64_t> &strides) {
 
 DdrView resolveDdrView(Value view) {
   DdrView info;
-
-  // 从外层往里剥，收集 subview（外层在前）
   SmallVector<memref::SubViewOp, 4> subs;
   Value cur = view;
   while (true) {
@@ -105,11 +91,10 @@ DdrView resolveDdrView(Value view) {
     }
     break;
   }
-  Value root = cur;
-  uint32_t base = ddrBaseAddr(root);
+  uint32_t base = ddrBaseAddr(cur);
   if (base == 0)
     return info;
-  auto rootType = mlir::dyn_cast<MemRefType>(root.getType());
+  auto rootType = mlir::dyn_cast<MemRefType>(cur.getType());
   if (!rootType || rootType.getRank() < 2)
     return info;
   SmallVector<int64_t, 8> curStrides;
@@ -125,11 +110,9 @@ DdrView resolveDdrView(Value view) {
   };
 
   int64_t linear = 0;
-  // 从最内层（贴近 root 的）往最外层叠
   for (auto it = subs.rbegin(); it != subs.rend(); ++it) {
     auto sub = *it;
     auto offsets = sub.getMixedOffsets();
-    auto sizes = sub.getMixedSizes();
     if (offsets.size() != curStrides.size())
       return info;
     int64_t off = 0;
@@ -140,8 +123,6 @@ DdrView resolveDdrView(Value view) {
     auto resType = mlir::cast<MemRefType>(sub.getType());
     SmallVector<int64_t, 8> newStrides;
     if (!hasStaticStrides(resType, newStrides)) {
-      // 动态 stride（bufferize 出来的实参）：按 source strides × subview 步长推，
-      // rank-reduced 的丢掉被降的 unit 维
       SmallVector<int64_t, 8> subStrides;
       for (auto &f : sub.getMixedStrides())
         subStrides.push_back(getV(f));
@@ -151,10 +132,8 @@ DdrView resolveDdrView(Value view) {
           continue;
         newStrides.push_back(curStrides[i] * subStrides[i]);
       }
-      if (newStrides.size() != static_cast<size_t>(resType.getRank())) {
-        // 兜底：按结果类型 packed 推（不应该走到，走到也至少是行主序）
+      if (newStrides.size() != static_cast<size_t>(resType.getRank()))
         packedStridesOf(resType, newStrides);
-      }
     }
     curStrides = newStrides;
   }
@@ -174,60 +153,94 @@ DdrView resolveDdrView(Value view) {
   return info;
 }
 
-uint32_t emitDmaLoadOp(DmaLoadOp dmaloadOp, llvm::raw_ostream &fileOS,
-                       uint32_t descAddr) {
-  uint32_t sram = dmaloadOp.getDst().getDefiningOp<SramOp>().getAddr();
-
-  DdrView view = resolveDdrView(dmaloadOp.getSrc());
-  if (!view.ok)
-    return descAddr;
-
-  uint32_t addr = view.base + static_cast<uint32_t>(view.linearElem) * view.elemBytes;
-  uint32_t srcStride = view.rowStrideElems * view.elemBytes;
-  uint32_t dstStride = view.cols * view.elemBytes;
-  // ISA 的 cols/stride 以 2 字节为单位（i32 数组按 cols=2*count 表达）
-  uint32_t colsUnit = view.cols * view.elemBytes / eclipse_runtime::DTYPE_SIZE;
-
-  fileOS << llvm::formatv("{0,-15} desc={1:x} sram={2:x} ddr={3:x} "
-                          "rows={4:d} cols={5:d} srcStride={6:d} "
-                          "dstStride={7:d}\n",
-                          "DMA_LOAD", descAddr, sram, addr, view.rows, colsUnit,
-                          srcStride, dstStride);
-
-  return descAddr + DESC_LEN;
-}
-
-uint32_t emitDmaStoreOp(DmaStoreOp dmastoreOp, llvm::raw_ostream &fileOS,
-                        uint32_t descAddr) {
-  uint32_t sram = dmastoreOp.getSrc().getDefiningOp<SramOp>().getAddr();
-
-  DdrView view = resolveDdrView(dmastoreOp.getDst());
-  if (!view.ok)
-    return descAddr;
-
-  uint32_t addr = view.base + static_cast<uint32_t>(view.linearElem) * view.elemBytes;
-  uint32_t colsUnit = view.cols * view.elemBytes / eclipse_runtime::DTYPE_SIZE;
-  uint32_t srcStride = view.cols * view.elemBytes;
-  uint32_t dstStride = view.rowStrideElems * view.elemBytes;
-
-  fileOS << llvm::formatv(
-      "{0,-15} desc={1:x} sram={2:x} ddr={3:x} rows={4:d} cols={5:d} "
-      "srcStride={6:d} dstStride={7:d}\n",
-      "DMA_STORE", descAddr, sram, addr, view.rows, colsUnit, srcStride,
-      dstStride);
-
-  return descAddr + DESC_LEN;
+const char *dtypeSuffix(Type elemType) {
+  return elemType.isF32() ? " dtype=fp32" : "";
 }
 
 } // namespace
 
-uint32_t emitDmaOp(Operation *op, llvm::raw_ostream &fileOS,
-                   uint32_t descAddr) {
-  if (auto dmaloadOp = mlir::dyn_cast<DmaLoadOp>(op))
-    return emitDmaLoadOp(dmaloadOp, fileOS, descAddr);
-  if (auto dmastoreOp = mlir::dyn_cast<DmaStoreOp>(op))
-    return emitDmaStoreOp(dmastoreOp, fileOS, descAddr);
+void emitDmaOp(Operation *op, llvm::raw_ostream &fileOS) {
+  if (auto loadOp = mlir::dyn_cast<DmaLoadOp>(op)) {
+    uint32_t local = loadOp.getDst().getDefiningOp<BufOp>().getAddr();
+    DdrView view = resolveDdrView(loadOp.getSrc());
+    if (!view.ok)
+      return;
+    uint32_t addr =
+        view.base + static_cast<uint32_t>(view.linearElem) * view.elemBytes;
+    uint32_t rowBytes = view.cols * view.elemBytes;
+    uint32_t srcStride = view.rowStrideElems * view.elemBytes;
+    uint32_t dstStride = rowBytes;
+    auto elemTy =
+        mlir::cast<MemRefType>(loadOp.getDst().getType()).getElementType();
+    fileOS << llvm::formatv(
+        "{0,-15} local={1:x} ddr={2:x} rows={3:d} rowBytes={4:d} "
+        "srcStride={5:d} dstStride={6:d}{7}\n",
+        "DMA_LOAD", local, addr, view.rows, rowBytes, srcStride, dstStride,
+        dtypeSuffix(elemTy));
+    return;
+  }
+  if (auto storeOp = mlir::dyn_cast<DmaStoreOp>(op)) {
+    uint32_t local = storeOp.getSrc().getDefiningOp<BufOp>().getAddr();
+    DdrView view = resolveDdrView(storeOp.getDst());
+    if (!view.ok)
+      return;
+    uint32_t addr =
+        view.base + static_cast<uint32_t>(view.linearElem) * view.elemBytes;
+    uint32_t rowBytes = view.cols * view.elemBytes;
+    uint32_t srcStride = rowBytes;
+    uint32_t dstStride = view.rowStrideElems * view.elemBytes;
+    auto elemTy =
+        mlir::cast<MemRefType>(storeOp.getSrc().getType()).getElementType();
+    fileOS << llvm::formatv(
+        "{0,-15} local={1:x} ddr={2:x} rows={3:d} rowBytes={4:d} "
+        "srcStride={5:d} dstStride={6:d}{7}\n",
+        "DMA_STORE", local, addr, view.rows, rowBytes, srcStride, dstStride,
+        dtypeSuffix(elemTy));
+    return;
+  }
   llvm_unreachable("emitDmaOp: not a DMA op");
+}
+
+void emitMteOp(Operation *op, llvm::raw_ostream &fileOS) {
+  if (auto mte = mlir::dyn_cast<MteLoadOp>(op)) {
+    uint32_t dst = mte.getDst().getDefiningOp<BufOp>().getAddr();
+    uint32_t src = mte.getSrc().getDefiningOp<BufOp>().getAddr();
+    auto srcShape = mlir::cast<MemRefType>(mte.getSrc().getType()).getShape();
+    uint32_t rows = static_cast<uint32_t>(srcShape[0]);
+    uint32_t cols = static_cast<uint32_t>(srcShape[1]);
+    uint32_t srcStride = cols * 2u;
+    fileOS << llvm::formatv("{0,-15} dst={1:x} src={2:x} rows={3:d} cols={4:d} "
+                            "srcStride={5:d}{6}\n",
+                            "MTE_LOAD", dst, src, rows, cols, srcStride,
+                            mte.getTranspose() ? " trans=1" : "");
+    return;
+  }
+  if (auto fp = mlir::dyn_cast<FixpipeStoreOp>(op)) {
+    uint32_t dst = fp.getDst().getDefiningOp<BufOp>().getAddr();
+    uint32_t src = fp.getSrc().getDefiningOp<BufOp>().getAddr();
+    auto dstTy = mlir::cast<MemRefType>(fp.getDst().getType());
+    uint32_t rows = static_cast<uint32_t>(dstTy.getShape()[0]);
+    uint32_t cols = static_cast<uint32_t>(dstTy.getShape()[1]);
+    bool dstFp32 = dstTy.getElementType().isF32();
+    uint32_t dstStride = cols * (dstFp32 ? 4u : 2u);
+    fileOS << llvm::formatv(
+        "{0,-15} dst={1:x} src={2:x} rows={3:d} cols={4:d} dstStride={5:d} "
+        "dstDtype={6}",
+        "FIXPIPE_STORE", dst, src, rows, cols, dstStride,
+        dstFp32 ? "fp32" : "fp16");
+    if (Value bias = fp.getBias()) {
+      uint32_t biasAddr = bias.getDefiningOp<BufOp>().getAddr();
+      bool bFp32 =
+          mlir::cast<MemRefType>(bias.getType()).getElementType().isF32();
+      fileOS << llvm::formatv(" bias={0:x} biasDtype={1}", biasAddr,
+                              bFp32 ? "fp32" : "fp16");
+    }
+    if (fp.getRelu())
+      fileOS << " relu=1";
+    fileOS << "\n";
+    return;
+  }
+  llvm_unreachable("emitMteOp: not an MTE/Fixpipe op");
 }
 
 } // namespace mlir::eclipse

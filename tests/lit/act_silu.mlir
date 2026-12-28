@@ -1,12 +1,22 @@
 // RUN: %eclipse-opt %s --one-shot-bufferize="bufferize-function-boundaries" --convert-linalg-to-eclipse | %FileCheck %s
 
-// silu 在 linalg 里没有具名 op（SwiGLU 拆出来就是这段），两种等价写法都要认：
-//   x / (1 + exp(-x))
-//   x * (1 / (1 + exp(-x)))
-// CHECK: eclipse.act {{.*}}kind = silu
-// CHECK: eclipse.act {{.*}}kind = silu
+// silu 在 v0.3 中由编译器在 UB 内拆成 fp32 原语序列：
+//   CAST(fp16->fp32) -> MUL(imm=-1) -> EXP -> ADD(imm=1) -> DIV -> CAST(fp32->fp16)
+// CHECK-LABEL: func.func @silu_div
+// CHECK: eclipse.cast
+// CHECK: eclipse.elementwise_mul {{.*}}imm = -1.000000e+00
+// CHECK: eclipse.exp
+// CHECK: eclipse.elementwise_add {{.*}}imm = 1.000000e+00
+// CHECK: eclipse.elementwise_div
+// CHECK: eclipse.cast
+// CHECK-LABEL: func.func @silu_mul
+// CHECK: eclipse.cast
+// CHECK: eclipse.exp
+// CHECK: eclipse.elementwise_div
+// CHECK: eclipse.cast
 // 相邻的 relu 不能被误认成 silu
-// CHECK: eclipse.act {{.*}}kind = relu
+// CHECK-LABEL: func.func @relu_still
+// CHECK: eclipse.relu
 
 #id = affine_map<(d0, d1) -> (d0, d1)>
 

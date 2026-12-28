@@ -41,24 +41,24 @@ python3 tools/layer_fused_check.py  # Qwen 单层融合 PASS
 1. **2.1 归档 v0.2 并冻结纯净 ISA v0.3 编码（已完成）**：
    - 已打 `git tag v0.2-qwen-e2e` 存档阶段 1 成果；
    - 定长 32B 指令包（20 条分组 opcode，含 `NOP/HALT`、一元操作拆为独立 `RELU/EXP/RSQRT/RCP`、`uint32_t flags` 禁 `bool`、2-bit `SRC/DST_DTYPE`、`base[0..7]` 锁存、16×16 分形寻址、转置唯一归属 `MTE_LOAD`、`FIXPIPE_STORE` 融合 `bias/ReLU` 字段、`EWISE` 16-bit 维度 + fp32 立即数、`REDUCE` 32-bit 维度、SFU 收敛为 `EXP/RSQRT/RCP`、去掉 `desc=` 的 `.easm` 语法）已定稿写入 `docs/spec/isa.md`，并同步对齐 `hardware.md` / `accuracy.md`。
-2. **2.2 共享头 `eclipse_isa.h` / `eclipse_pkg.sv` + `.easm` 公共加载库**：
-   - 更新 `runtime/include/eclipse_isa.h`（32B `Instruction` 结构体，全字段 `static_assert(sizeof/offsetof)`）与 `rtl/common/eclipse_pkg.sv` 逐位镜像；
-   - 把 `.easm` 解析与 32B 打包从 `tools/eclipse-run.cpp` 抽到 `runtime/`（`easm_loader`）供模拟器和 Verilator 共用，补全 20 条指令往返编解码单测。
-3. **2.3 稀疏 DDR 模型 + Verilator / Yosys 脚手架与 `check-rtl`**：
-   - 写按 4KB 页稀疏分配的 DDR C++ 行为模型（`rtl/tb/common/ddr_model.*`，16B 突发、40R/20W 及 10~80 拍随机延迟、16 在飞、翻页惩罚）；
-   - 搭建 Verilator 对拍驱动桥、Yosys 综合检查脚本与 CMake `check-rtl` 目标。
-4. **2.4 重写干净 CModel 功能层（`cmodel_exec.cpp`）**：
-   - 移除旧 `UB` 直连 `Cube`、旧 `descPtr` 和 `SILU`；升级为 `UB + L0A/L0B/L0C + base[0..7] + e0..e7`；
-   - 实现全部 20 条指令纯功能语义（分形重排/转置、`MATMUL` 预加载旧 `L0C` 对齐硬件顺序、`FIXPIPE_STORE` fp16/fp32 与 bias/ReLU、`VU` fp16/fp32 + `CAST` + `IMM` + `--sfu=lut` 64 项分段线性 + 1 次牛顿），保留 `-O3` / OpenMP 加速。
-5. **2.5 重写事件驱动时序层 + 重构 `eclipse-run` + 升级 `hazard_check.py`**：
-   - 删除旧 `11536` 串行公式，实现事件驱动架构时序层（32B 取指/256B I-Buffer、四条并发队列 `DMA_Q/MTE_Q/CUBE_Q/VEC_Q`、`SYNC` 与 `SET_EVENT/WAIT_EVENT`、`UB` 32-bank 3 端口仲裁 `DMA > MTE > VU`、DDR 延迟与在飞限制、真实硬件吞吐），输出全部 10 项 `perf_*` 与 `--no-overlap` 开关；
-   - 重构 `tools/eclipse-run.cpp` 接入 `easm_loader`；升级 `tools/hazard_check.py` 支持 `UB/L0A/L0B/L0C`、`rowBytes`、`IMM`、`CAST` 与事件偏序检查。
-6. **2.6 编译器基础迁移到 v0.3（先用保守 `SYNC` 保通）**：
-   - `EclipseDialect` 新增 `UB/L0A/L0B/L0C` 空间与 `mte_load / fixpipe_store / cast / set_event / wait_event`，原 `act` 拆分为独立 `relu / exp / rsqrt / rcp` 并移除 `SILU`；
-   - `MatmulLowering` 按 `L0A/L0B/L0C ≤ 64KB` 重算分块并走纯 `L0` 单通路（`transB` 下沉至 `MTE_LOAD`，`FIXPIPE_STORE` 融合字段先置 0 留待阶段 4）；`ActLowering` 将 `SILU` 拆解为 `VU` 原语；`EclipseAllocate` 升级为 4 块片上存储独立 free-list；`EclipseToEasm` 去掉 `desc=` 并切纯按字节 `rowBytes`。
-7. **2.7 全量测试迁移 + Qwen 单层 Baseline 体检**：
-   - 迁移 golden / lit / e2e 到 v0.3，跑通全量测试（`check-eclipse` / `check-golden` / `check-accuracy` / `check-layer` / `check-layer-fused` / `check-rtl`，容差不放宽）；
-   - 用新架构模拟器跑 Qwen 单层（prefill + decode，含 `--no-overlap` 与 `--sfu=lut` 对拍）产出阶段 4 优化前的 Baseline 体检报告。
+2. **2.2 共享头 `eclipse_isa.h` / `eclipse_pkg.sv` + `.easm` 公共加载库（已完成）**：
+   - 已重写 `runtime/include/eclipse_isa.h`（32B `Instruction` 结构体，全字段 `static_assert(sizeof/offsetof)`）与 `rtl/common/eclipse_pkg.sv` 逐位镜像（Verilator lint 0 warning）；
+   - 已抽出独立库 `EclipseEasm`（`runtime/include/easm_loader.h` + `runtime/lib/easm_loader.cpp`）供模拟器和 Verilator 共用，配齐 `tests/unit/test_easm_loader.cpp` 与 `check-easm` 目标，20 条指令往返编解码及负例测试全部通过。
+3. **2.3 稀疏 DDR 模型 + Verilator / Yosys 脚手架与 `check-rtl`（已完成）**：
+   - 已写按 4KB 页稀疏分配的 `SparseDDR`（`runtime/include/sparse_ddr.h`）及周期级 `DdrModel` / `CosimBridge`（`rtl/tb/common/`）；
+   - 已搭建 `scripts/yosys_check.sh` 与 `rtl/CMakeLists.txt` 的 `check-rtl` 目标（`test_ddr_model` + Verilator lint + Yosys 0.52 全 PASS）。
+4. **2.4 重写干净 CModel 功能层（`cmodel_exec.cpp`）（已完成）**：
+   - 已移除旧 `UB` 直连 `Cube`、旧 `descPtr` 和 `SILU`；升级为 `UB + L0A/L0B/L0C + base[0..7] + e0..e7`；
+   - 已实现全部 20 条指令纯功能语义（16×16 分形重排/转置、`MATMUL` 预加载旧 `L0C` 累加、`FIXPIPE_STORE` fp16/fp32 与 bias/ReLU、`VU` fp16/fp32 + `CAST` + `IMM` + `--sfu=lut` 64 项分段线性 + 1 次牛顿）。
+5. **2.5 重写事件驱动时序层 + 重构 `eclipse-run` + 升级 `hazard_check.py`（已完成）**：
+   - 已删除旧 `11536` 串行公式，实现事件驱动架构时序层，输出全部 12 项 `perf_*` 与 `--no-overlap` / `--sfu=lut` / `--perf` 开关，并配齐 `check-sim` 单测；
+   - 已重构 `tools/eclipse-run.cpp` 接入 `easm_loader`；升级 `tools/hazard_check.py` 支持 `UB/L0A/L0B/L0C/DDR`、`rowBytes`、`IMM`、`CAST` 与事件偏序检查。
+6. **2.6 编译器基础迁移到 v0.3（先用保守 `SYNC` 保通）（已完成）**：
+   - `EclipseDialect` 已升级为 `0=UB, 1=DDR, 2=L0A, 3=L0B, 4=L0C` 与 `eclipse.buf`（`mte_load / fixpipe_store / cast / set_event / wait_event`，原 `act` 拆分为 `relu / exp / rsqrt / rcp` 并移除 `SILU`）；
+   - `MatmulLowering` 按 L0 ≤ 64KB + UB ≤ 384KB 分块并走纯 `L0` 单通路；`ActLowering` 在 UB 内用 `CAST` fp32 拆解 `SILU`（自动按行分块）；`EclipseAllocate` 升级为 4 块片上存储独立 free-list；`EclipseToEasm` 纯 v0.3 `.easm`。
+7. **2.7 全量测试迁移 + Qwen 单层 Baseline 体检（已完成）**：
+   - 已迁移 golden / lit / e2e 到 v0.3，`check-easm` / `check-rtl` / `check-sim` / `check-eclipse`（30/30）/ `check-golden` / `check-accuracy`（34/34）/ `check-layer` / `check-layer-fused` 全 PASS（容差未放宽）；
+   - 已产出 Qwen 单层 v0.3 Baseline 体检报告：`docs/notes/cycle-report-v0.3-baseline.md`。
 
 ### 阶段 3：纯净单通路 RTL 实现与逐模块对拍
 
@@ -90,4 +90,5 @@ python3 tools/layer_fused_check.py  # Qwen 单层融合 PASS
 - **int8 / W4 量化**：等 v0.3 全模型性能复盘完、看清 Decode 权重带宽瓶颈后再做。
 - **SIMT 扩展**：在现有 SIMD + 矩阵阵列主线之外，按兴趣探索面向不规则算子/动态分支的 SIMT 执行模型与前端编译路径。
 - **MoE 支持**：扩展稀疏路由（Top-K gating）与 Grouped GEMM / 动态专家分发，在现有稠密 LLM 链路跑透后再做。
+- **片内多核（SPMD）扩展**：等阶段 4 单核全套收官后再做——复用现有单核与 `base[0..7]` 架构，在模拟器实例化多核 + 多通道 DDR / 共享 L2 与核间屏障，在编译器补 SPMD 切分 Pass（如 Head / N 维负载均衡）并输出 1/2/4 核扩展效率对比（RTL 仅按需验小规模 2 核仲裁）。
 - **多卡通信模拟 / CNN**：按个人兴趣选做。

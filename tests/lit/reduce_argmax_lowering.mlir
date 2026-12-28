@@ -5,9 +5,9 @@
 // linalg 的双输出 argmax generic 要认成 REDUCE kind=argmax，并把索引缓冲接上 SRAM。
 // IR: eclipse.reduce {{.*}}kind = argmax
 // IR: memref<8x1xi32>
-// 索引数组走 DMA 时按 2 字节为单位表达：cols=2、stride=4。
-// EASM: REDUCE {{.*}}idx={{.*}}rows=8 cols=16 kind=3
-// EASM: DMA_STORE {{.*}}rows=8 cols=2 srcStride=4 dstStride=4
+// 索引数组走 DMA 时纯按字节表达：rowBytes=4、stride=4。
+// EASM: REDUCE {{.*}}idx={{.*}}rows=8 cols=16 kind=ARGMAX
+// EASM: DMA_STORE {{.*}}rows=8 rowBytes=4 srcStride=4 dstStride=4
 
 func.func @argmax_8x16(%A: tensor<8x16xf16>) -> (tensor<8x1xf16>, tensor<8x1xi32>) {
   %initv = tensor.empty() : tensor<8x1xf16>

@@ -1,22 +1,23 @@
-// 指令执行：每条 opcode 一个函数，CModel::exec 只做派发。
+// EclipseNPU v0.3 pure functional execution (no timing).
 #include "cmodel.h"
+
 #include "eclipse_assert.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 using namespace eclipse_runtime;
 
 namespace {
 
-/// REDUCE_ARGMAX 归约时跟着值一起走的 (值, 索引)
 struct ValueIndex {
   float value;
   uint32_t index;
 };
 
-/// 最大值：NaN 传播；±0 取 +0（有 +0 就是 +0，全 -0 才是 -0）
 float reduceMax(float a, float b) {
   if (std::isnan(a) || std::isnan(b))
     return std::numeric_limits<float>::quiet_NaN();
@@ -25,12 +26,10 @@ float reduceMax(float a, float b) {
   if (b > a)
     return b;
   if (a == 0.0f && b == 0.0f)
-    return std::signbit(a) ? b : a;
+    return std::signbit(a) ? b : a; // +0.0 > -0.0
   return a;
 }
 
-/// 值的规则与 reduceMax 一致；索引取第一个数值上等于值的元素
-/// （值为 NaN 时取第一个 NaN），保证 MAX 和 ARGMAX 的结果自洽
 ValueIndex reduceArgmax(const ValueIndex &a, const ValueIndex &b) {
   const float value = reduceMax(a.value, b.value);
   if (std::isnan(value))
@@ -38,200 +37,431 @@ ValueIndex reduceArgmax(const ValueIndex &a, const ValueIndex &b) {
   return {value, (a.value == value) ? a.index : b.index};
 }
 
-void execDmaLoad(CModel &sim, uint32_t descPtr) {
-  const auto *desc = reinterpret_cast<const DMAParam *>(sim.ddr(descPtr));
-  ECLIPSE_ASSERT((desc->sramAddr % 16 == 0) && (desc->ddrAddr % 16 == 0),
-                 "dma load: address must be 16-byte aligned");
-  for (uint32_t i = 0; i < desc->rows; i++) {
-    const uint8_t *src = sim.ddr(desc->ddrAddr + (desc->srcStride * i));
-    // 在packet情况下，desc->dstStride与desc->cols * DTYPE_SIZE相等
-    uint8_t *dst = sim.sram(desc->sramAddr + (desc->dstStride * i));
-    memcpy(dst, src, desc->cols * DTYPE_SIZE);
+bool rangesOverlap(uint32_t a0, uint64_t aLen, uint32_t b0, uint64_t bLen) {
+  uint64_t a1 = static_cast<uint64_t>(a0) + aLen;
+  uint64_t b1 = static_cast<uint64_t>(b0) + bLen;
+  return static_cast<uint64_t>(a0) < b1 && static_cast<uint64_t>(b0) < a1;
+}
+
+uint32_t addBaseChecked(const CModel &sim, uint32_t rawAddr, uint32_t flags) {
+  uint32_t id = getBaseRegId(flags);
+  uint64_t eff =
+      static_cast<uint64_t>(rawAddr) + static_cast<uint64_t>(sim.baseReg(id));
+  ECLIPSE_ASSERT(eff <= 0xFFFFFFFFull, "base + addr wrapped uint32");
+  return static_cast<uint32_t>(eff);
+}
+
+void assertNoBase(uint32_t flags) {
+  ECLIPSE_ASSERT(getBaseRegId(flags) == 0u,
+                 "BASE_REG_ID must be 0 for this instruction");
+}
+
+void execDmaLoad(CModel &sim, const Instruction &inst) {
+  const auto &p = inst.dma;
+  uint32_t ddrAddr = addBaseChecked(sim, p.ddrAddr, inst.flags);
+  ECLIPSE_ASSERT((p.localAddr % DMA_ALIGN_BYTES) == 0 &&
+                     (ddrAddr % DMA_ALIGN_BYTES) == 0,
+                 "DMA_LOAD: addresses must be 16-byte aligned");
+  if (p.rows == 0 || p.rowBytes == 0)
+    return;
+  std::vector<uint8_t> rowBuf(p.rowBytes);
+  for (uint32_t r = 0; r < p.rows; ++r) {
+    uint32_t src = ddrAddr + r * p.srcStride;
+    uint32_t dst = p.localAddr + r * p.dstStride;
+    sim.readDDR(src, rowBuf.data(), p.rowBytes);
+    std::memcpy(sim.localWritePtr(dst, p.rowBytes), rowBuf.data(), p.rowBytes);
   }
 }
 
-void execDmaStore(CModel &sim, uint32_t descPtr) {
-  const auto *desc = reinterpret_cast<const DMAParam *>(sim.ddr(descPtr));
-  ECLIPSE_ASSERT((desc->sramAddr % 16 == 0) && (desc->ddrAddr % 16 == 0),
-                 "dma store: address must be 16-byte aligned");
-  for (uint32_t i = 0; i < desc->rows; i++) {
-    const uint8_t *src = sim.sram(desc->sramAddr + (desc->srcStride * i));
-    uint8_t *dst = sim.ddr(desc->ddrAddr + (desc->dstStride * i));
-    memcpy(dst, src, desc->cols * DTYPE_SIZE);
+void execDmaStore(CModel &sim, const Instruction &inst) {
+  const auto &p = inst.dma;
+  uint32_t ddrAddr = addBaseChecked(sim, p.ddrAddr, inst.flags);
+  ECLIPSE_ASSERT((p.localAddr % DMA_ALIGN_BYTES) == 0 &&
+                     (ddrAddr % DMA_ALIGN_BYTES) == 0,
+                 "DMA_STORE: addresses must be 16-byte aligned");
+  if (p.rows == 0 || p.rowBytes == 0)
+    return;
+  for (uint32_t r = 0; r < p.rows; ++r) {
+    uint32_t src = p.localAddr + r * p.srcStride;
+    uint32_t dst = ddrAddr + r * p.dstStride;
+    sim.writeDDR(dst, sim.ub(src, p.rowBytes), p.rowBytes);
   }
 }
 
-void execMatmul(CModel &sim, uint32_t descPtr) {
-  const auto *desc = reinterpret_cast<const MatmulParam *>(sim.ddr(descPtr));
-  const uint32_t dstEnd = desc->dstAddr + desc->M * desc->N * DTYPE_SIZE;
-  const uint32_t lhsEnd = desc->lhsAddr + desc->M * desc->K * DTYPE_SIZE;
-  const uint32_t rhsEnd = desc->rhsAddr + desc->K * desc->N * DTYPE_SIZE;
-  ECLIPSE_ASSERT((desc->dstAddr >= lhsEnd || desc->lhsAddr >= dstEnd) &&
-                     (desc->dstAddr >= rhsEnd || desc->rhsAddr >= dstEnd) &&
-                     (desc->lhsAddr >= rhsEnd || desc->rhsAddr >= lhsEnd),
-                 "matmul: dst/lhs/rhs must not overlap");
-  for (uint32_t m = 0; m < desc->M; m++) {
-    for (uint32_t n = 0; n < desc->N; n++) {
-      float acc = 0.0f;
-      for (uint32_t k = 0; k < desc->K; k++) {
-        const uint32_t lhsOff =
-            desc->transA ? (k * desc->M + m) : (m * desc->K + k);
-        const uint32_t rhsOff =
-            desc->transB ? (n * desc->K + k) : (k * desc->N + n);
-        acc += sim.readFP16(desc->lhsAddr + lhsOff * DTYPE_SIZE) *
-               sim.readFP16(desc->rhsAddr + rhsOff * DTYPE_SIZE);
+void execMteLoad(CModel &sim, const Instruction &inst) {
+  const auto &p = inst.mteLoad;
+  ECLIPSE_ASSERT(getSrcDType(inst.flags) == DType::FP16,
+                 "MTE_LOAD: only fp16 supported");
+  uint32_t srcBase = addBaseChecked(sim, p.srcAddr, inst.flags);
+  uint32_t srcStride = p.srcStride ? p.srcStride : p.cols * 2u;
+  bool trans = (inst.flags & MTE_TRANSPOSE_16X16) != 0u;
+  bool toL0A = (p.dstAddr >= L0A_BASE && p.dstAddr < L0A_BASE + L0A_SIZE);
+  bool toL0B = (p.dstAddr >= L0B_BASE && p.dstAddr < L0B_BASE + L0B_SIZE);
+  ECLIPSE_ASSERT(toL0A || toL0B, "MTE_LOAD: dstAddr must be in L0A or L0B");
+  ECLIPSE_ASSERT((p.dstAddr % 32u) == 0,
+                 "MTE_LOAD: dstAddr must be 32-byte aligned");
+
+  if (toL0A) {
+    uint32_t M = trans ? p.cols : p.rows;
+    uint32_t K = trans ? p.rows : p.cols;
+    uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, 16));
+    uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, 16));
+    uint32_t totalBytes = M1 * K1 * 512u;
+    (void)sim.l0a(p.dstAddr, totalBytes);
+    for (uint32_t m = 0; m < M1 * 16u; ++m) {
+      for (uint32_t k = 0; k < K1 * 16u; ++k) {
+        uint16_t val = 0u;
+        if (m < M && k < K) {
+          uint32_t sr = trans ? k : m;
+          uint32_t sc = trans ? m : k;
+          val = loadU16(sim.ub(srcBase + sr * srcStride + sc * 2u, 2));
+        }
+        uint32_t dstA = fractalAddrL0A(p.dstAddr, m, k, K1);
+        storeU16(sim.l0a(dstA, 2), val);
       }
-      if (desc->accumulate)
-        acc += sim.readFP16(desc->dstAddr + ((m * desc->N) + n) * DTYPE_SIZE);
-
-      sim.writeFP16(desc->dstAddr + ((m * desc->N) + n) * DTYPE_SIZE, acc);
+    }
+  } else {
+    uint32_t K = trans ? p.cols : p.rows;
+    uint32_t N = trans ? p.rows : p.cols;
+    uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, 16));
+    uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, 16));
+    uint32_t totalBytes = K1 * N1 * 512u;
+    (void)sim.l0b(p.dstAddr, totalBytes);
+    for (uint32_t k = 0; k < K1 * 16u; ++k) {
+      for (uint32_t n = 0; n < N1 * 16u; ++n) {
+        uint16_t val = 0u;
+        if (k < K && n < N) {
+          uint32_t sr = trans ? n : k;
+          uint32_t sc = trans ? k : n;
+          val = loadU16(sim.ub(srcBase + sr * srcStride + sc * 2u, 2));
+        }
+        uint32_t dstB = fractalAddrL0B(p.dstAddr, k, n, N1);
+        storeU16(sim.l0b(dstB, 2), val);
+      }
     }
   }
 }
 
-void execElementwise(CModel &sim, uint32_t descPtr, OpCode op) {
-  const auto *desc = reinterpret_cast<const EwiseParam *>(sim.ddr(descPtr));
-  ECLIPSE_ASSERT(desc->cols != 0 && desc->rhsBlk != 0,
-                 "ewize: cols/rhsBlk must be non-zero");
-  ECLIPSE_ASSERT(desc->cols % desc->rhsBlk == 0,
-                 "ewize: cols must be divisible by rhsBlk");
+void execFixpipeStore(CModel &sim, const Instruction &inst) {
+  const auto &p = inst.fixpipe;
+  ECLIPSE_ASSERT(getSrcDType(inst.flags) == DType::FP32,
+                 "FIXPIPE_STORE: SRC_DTYPE must be FP32");
+  DType dstDt = getDstDType(inst.flags);
+  ECLIPSE_ASSERT(dstDt == DType::FP16 || dstDt == DType::FP32,
+                 "FIXPIPE_STORE: dstDtype must be fp16 or fp32");
+  uint32_t dstBase = addBaseChecked(sim, p.dstAddr, inst.flags);
+  uint32_t dstElemBytes = dtypeBytes(dstDt);
+  uint32_t dstStride = p.dstStride ? p.dstStride : p.cols * dstElemBytes;
+  bool biasEn = (inst.flags & FIXPIPE_BIAS_EN) != 0u;
+  bool reluEn = (inst.flags & FIXPIPE_RELU_EN) != 0u;
+  DType biasDt = (inst.flags & FIXPIPE_BIAS_FP32) ? DType::FP32 : DType::FP16;
+  uint32_t biasElemBytes = dtypeBytes(biasDt);
 
-  const uint32_t n = desc->rows * desc->cols;
-  for (uint32_t i = 0; i < n; i++) {
-    const float lhs = sim.readFP16(desc->lhsAddr + i * DTYPE_SIZE);
+  uint32_t M = p.rows;
+  uint32_t N = p.cols;
+  uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, 16));
+  uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, 16));
+  ECLIPSE_ASSERT((p.srcAddr % 64u) == 0,
+                 "FIXPIPE_STORE: srcAddr must be 64-byte aligned");
+  (void)sim.l0c(p.srcAddr, M1 * N1 * 1024u);
 
-    const uint32_t s = (i / desc->cols) * desc->rhsStride + i % desc->rhsBlk;
-    const float rhs = sim.readFP16(desc->rhsAddr + s * DTYPE_SIZE);
-
-    if (op == OpCode::ELEMENTWISE_ADD)
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, lhs + rhs);
-    else if (op == OpCode::ELEMENTWISE_SUB)
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, lhs - rhs);
-    else if (op == OpCode::ELEMENTWISE_MUL)
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, lhs * rhs);
-    else if (op == OpCode::ELEMENTWISE_DIV) {
-      ECLIPSE_ASSERT((rhs != 0), "The divisor cannot be zero.");
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, lhs / rhs);
+  for (uint32_t m = 0; m < M; ++m) {
+    for (uint32_t n = 0; n < N; ++n) {
+      float v = loadF32(sim.l0c(fractalAddrL0C(p.srcAddr, m, n, N1), 4));
+      if (biasEn)
+        v += sim.readUBElem(p.biasAddr + n * biasElemBytes, biasDt);
+      if (reluEn && !std::isnan(v))
+        v = (v > 0.0f) ? v : 0.0f;
+      sim.writeUBElem(dstBase + m * dstStride + n * dstElemBytes, dstDt, v);
     }
   }
 }
 
-void execAct(CModel &sim, uint32_t descPtr) {
-  const auto *desc = reinterpret_cast<const ActParam *>(sim.ddr(descPtr));
-  switch (desc->kind) {
-  case ActKind::RELU: {
-    for (uint32_t i = 0; i < desc->n; i++) {
-      const float src = sim.readFP16(desc->srcAddr + i * DTYPE_SIZE);
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, src > 0.0f ? src : 0.0f);
+void execMatmul(CModel &sim, const Instruction &inst) {
+  assertNoBase(inst.flags);
+  const auto &p = inst.matmul;
+  ECLIPSE_ASSERT(getSrcDType(inst.flags) == DType::FP16,
+                 "MATMUL: only fp16 input supported");
+  ECLIPSE_ASSERT((p.lhsAddr % 32u) == 0 && (p.rhsAddr % 32u) == 0 &&
+                     (p.dstAddr % 64u) == 0,
+                 "MATMUL: L0 alignment violated");
+
+  uint32_t M = p.M, N = p.N, K = p.K;
+  uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, 16));
+  uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, 16));
+  uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, 16));
+  uint32_t aBytes = M1 * K1 * 512u;
+  uint32_t bBytes = K1 * N1 * 512u;
+  uint32_t cBytes = M1 * N1 * 1024u;
+  ECLIPSE_ASSERT(aBytes <= L0A_SIZE && bBytes <= L0B_SIZE && cBytes <= L0C_SIZE,
+                 "MATMUL: padded tile exceeds 64 KiB L0 capacity");
+  (void)sim.l0a(p.lhsAddr, aBytes);
+  (void)sim.l0b(p.rhsAddr, bBytes);
+  (void)sim.l0c(p.dstAddr, cBytes);
+
+  bool accMode = (inst.flags & MM_ACCUMULATE) != 0u;
+  for (uint32_t m = 0; m < M; ++m) {
+    for (uint32_t n = 0; n < N; ++n) {
+      uint32_t cAddr = fractalAddrL0C(p.dstAddr, m, n, N1);
+      // Preload existing L0C fp32 value before accumulating k = 0..K-1
+      float acc = accMode ? loadF32(sim.l0c(cAddr, 4)) : 0.0f;
+      for (uint32_t k = 0; k < K; ++k) {
+        uint16_t ha = loadU16(sim.l0a(fractalAddrL0A(p.lhsAddr, m, k, K1), 2));
+        uint16_t hb = loadU16(sim.l0b(fractalAddrL0B(p.rhsAddr, k, n, N1), 2));
+        acc += fp16ToFp32(ha) * fp16ToFp32(hb);
+      }
+      storeF32(sim.l0c(cAddr, 4), acc);
     }
-    break;
-  }
-  case ActKind::EXP: {
-    for (uint32_t i = 0; i < desc->n; i++) {
-      const float src = sim.readFP16(desc->srcAddr + i * DTYPE_SIZE);
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, std::exp(src));
-    }
-    break;
-  }
-  case ActKind::RSQRT: {
-    for (uint32_t i = 0; i < desc->n; i++) {
-      const float src = sim.readFP16(desc->srcAddr + i * DTYPE_SIZE);
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, 1.0 / std::sqrt(src));
-    }
-    break;
-  }
-  case ActKind::SILU: {
-    for (uint32_t i = 0; i < desc->n; i++) {
-      const float src = sim.readFP16(desc->srcAddr + i * DTYPE_SIZE);
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE,
-                    src / (1.0 + std::exp(-src)));
-    }
-    break;
-  }
-  default: {
-    ECLIPSE_ASSERT(false, "unsupported act kind");
-  }
   }
 }
 
-void execReduce(CModel &sim, uint32_t descPtr) {
-  const auto *desc = reinterpret_cast<const ReduceParam *>(sim.ddr(descPtr));
-  ECLIPSE_ASSERT(desc->rows != 0 && desc->cols != 0,
-                 "reduce: rows/cols must be non-zero");
-  ECLIPSE_ASSERT((desc->kind == ReduceKind::ARGMAX) == (desc->idxAddr != 0),
-                 "reduce: idxAddr is only used by ARGMAX");
-  switch (desc->kind) {
-  case ReduceKind::MAX: {
-    for (uint32_t i = 0; i < desc->rows; i++) {
-      const uint32_t row = desc->srcAddr + i * desc->cols * DTYPE_SIZE;
-      float max = sim.readFP16(row);
-      for (uint32_t j = 1; j < desc->cols; j++)
-        max = reduceMax(max, sim.readFP16(row + j * DTYPE_SIZE));
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, max);
+void execElementwise(CModel &sim, const Instruction &inst, OpCode op) {
+  assertNoBase(inst.flags);
+  const auto &p = inst.ewise;
+  DType dt = getSrcDType(inst.flags);
+  ECLIPSE_ASSERT(dt == DType::FP16 || dt == DType::FP32,
+                 "ELEMENTWISE: only fp16/fp32 supported");
+  ECLIPSE_ASSERT(getDstDType(inst.flags) == dt,
+                 "ELEMENTWISE: src and dst dtype must match");
+  uint32_t elemBytes = dtypeBytes(dt);
+  uint32_t rows = p.rows;
+  uint32_t cols = p.cols;
+  uint64_t n = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+  uint64_t ioBytes = n * elemBytes;
+  ECLIPSE_ASSERT(cols != 0, "ELEMENTWISE: cols must be non-zero");
+
+  bool immEn = (inst.flags & EWISE_IMM_EN) != 0u;
+  if (p.dstAddr != p.lhsAddr) {
+    ECLIPSE_ASSERT(
+        !rangesOverlap(p.dstAddr, ioBytes, p.lhsAddr, ioBytes),
+        "ELEMENTWISE: partial overlap between dst and lhs forbidden");
+  }
+
+  float immVal = 0.0f;
+  if (immEn) {
+    std::memcpy(&immVal, &p.rhsOrImm, sizeof(immVal));
+  } else {
+    ECLIPSE_ASSERT(p.rhsBlk != 0 && (cols % p.rhsBlk) == 0,
+                   "ELEMENTWISE: rhsBlk must be >0 and divide cols");
+    uint64_t rhsElems =
+        (p.rhsStride == 0)
+            ? static_cast<uint64_t>(p.rhsBlk)
+            : (static_cast<uint64_t>(rows - 1) * p.rhsStride + p.rhsBlk);
+    uint64_t rhsBytes = rhsElems * elemBytes;
+    bool isNoBcast = (p.rhsBlk == cols && p.rhsStride == cols);
+    if (rangesOverlap(p.dstAddr, ioBytes, p.rhsOrImm, rhsBytes)) {
+      ECLIPSE_ASSERT(isNoBcast && p.dstAddr == p.rhsOrImm,
+                     "ELEMENTWISE: illegal overlap between dst and rhs");
+    }
+  }
+
+  bool useLut = sim.sfuLutMode();
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t c = 0; c < cols; ++c) {
+      uint32_t idx = r * cols + c;
+      float lhs = sim.readUBElem(p.lhsAddr + idx * elemBytes, dt);
+      float rhs =
+          immEn
+              ? immVal
+              : sim.readUBElem(p.rhsOrImm + (r * p.rhsStride + (c % p.rhsBlk)) *
+                                                elemBytes,
+                               dt);
+      float res = 0.0f;
+      switch (op) {
+      case OpCode::ELEMENTWISE_ADD:
+        res = lhs + rhs;
+        break;
+      case OpCode::ELEMENTWISE_SUB:
+        res = lhs - rhs;
+        break;
+      case OpCode::ELEMENTWISE_MUL:
+        res = lhs * rhs;
+        break;
+      case OpCode::ELEMENTWISE_DIV:
+        res = useLut ? (lhs * CModel::rcpLut(rhs)) : (lhs / rhs);
+        break;
+      default:
+        ECLIPSE_ASSERT(false, "invalid elementwise op");
+      }
+      sim.writeUBElem(p.dstAddr + idx * elemBytes, dt, res);
+    }
+  }
+}
+
+void execUnary(CModel &sim, const Instruction &inst, OpCode op) {
+  assertNoBase(inst.flags);
+  const auto &p = inst.unary;
+  DType dt = getSrcDType(inst.flags);
+  ECLIPSE_ASSERT(dt == DType::FP16 || dt == DType::FP32,
+                 "UNARY: only fp16/fp32 supported");
+  ECLIPSE_ASSERT(getDstDType(inst.flags) == dt,
+                 "UNARY: src and dst dtype must match");
+  uint32_t elemBytes = dtypeBytes(dt);
+  bool useLut = sim.sfuLutMode();
+  for (uint32_t i = 0; i < p.n; ++i) {
+    float x = sim.readUBElem(p.srcAddr + i * elemBytes, dt);
+    float y = 0.0f;
+    switch (op) {
+    case OpCode::RELU:
+      y = std::isnan(x) ? x : ((x > 0.0f) ? x : 0.0f);
+      break;
+    case OpCode::EXP:
+      y = useLut ? CModel::expLut(x) : std::exp(x);
+      break;
+    case OpCode::RSQRT:
+      y = useLut ? CModel::rsqrtLut(x) : (1.0f / std::sqrt(x));
+      break;
+    case OpCode::RCP:
+      y = useLut ? CModel::rcpLut(x) : (1.0f / x);
+      break;
+    default:
+      ECLIPSE_ASSERT(false, "invalid unary op");
+    }
+    sim.writeUBElem(p.dstAddr + i * elemBytes, dt, y);
+  }
+}
+
+void execReduce(CModel &sim, const Instruction &inst) {
+  assertNoBase(inst.flags);
+  const auto &p = inst.reduce;
+  ECLIPSE_ASSERT(p.rows != 0 && p.cols != 0,
+                 "REDUCE: rows/cols must be non-zero");
+  DType srcDt = getSrcDType(inst.flags);
+  DType dstDt = getDstDType(inst.flags);
+  ECLIPSE_ASSERT((srcDt == DType::FP16 || srcDt == DType::FP32) &&
+                     (dstDt == DType::FP16 || dstDt == DType::FP32),
+                 "REDUCE: only fp16/fp32 supported");
+  uint32_t srcElemBytes = dtypeBytes(srcDt);
+  uint32_t dstElemBytes = dtypeBytes(dstDt);
+  ReduceKind kind = static_cast<ReduceKind>(p.kind);
+  ECLIPSE_ASSERT((kind == ReduceKind::ARGMAX) == (p.idxAddr != 0u),
+                 "REDUCE: idxAddr is only used by ARGMAX");
+
+  switch (kind) {
+  case ReduceKind::MAX:
+    for (uint32_t r = 0; r < p.rows; ++r) {
+      uint32_t row = p.srcAddr + r * p.cols * srcElemBytes;
+      float m = sim.readUBElem(row, srcDt);
+      for (uint32_t c = 1; c < p.cols; ++c)
+        m = reduceMax(m, sim.readUBElem(row + c * srcElemBytes, srcDt));
+      sim.writeUBElem(p.dstAddr + r * dstElemBytes, dstDt, m);
     }
     break;
-  }
   case ReduceKind::SUM:
   case ReduceKind::SQUARE_SUM: {
-    // fp32 累加，只在写回时舍入一次；SQUARE_SUM 把平方折进归约输入端
-    const bool square = desc->kind == ReduceKind::SQUARE_SUM;
-    const auto scale = [square](float x) { return square ? x * x : x; };
-    for (uint32_t i = 0; i < desc->rows; i++) {
-      const uint32_t row = desc->srcAddr + i * desc->cols * DTYPE_SIZE;
-      float sum = scale(sim.readFP16(row));
-      for (uint32_t j = 1; j < desc->cols; j++)
-        sum += scale(sim.readFP16(row + j * DTYPE_SIZE));
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, sum);
+    bool sq = (kind == ReduceKind::SQUARE_SUM);
+    for (uint32_t r = 0; r < p.rows; ++r) {
+      uint32_t row = p.srcAddr + r * p.cols * srcElemBytes;
+      float x0 = sim.readUBElem(row, srcDt);
+      float s = sq ? (x0 * x0) : x0;
+      for (uint32_t c = 1; c < p.cols; ++c) {
+        float x = sim.readUBElem(row + c * srcElemBytes, srcDt);
+        s += sq ? (x * x) : x;
+      }
+      sim.writeUBElem(p.dstAddr + r * dstElemBytes, dstDt, s);
     }
     break;
   }
-  case ReduceKind::ARGMAX: {
-    for (uint32_t i = 0; i < desc->rows; i++) {
-      const uint32_t row = desc->srcAddr + i * desc->cols * DTYPE_SIZE;
-      ValueIndex result{sim.readFP16(row), 0};
-      for (uint32_t j = 1; j < desc->cols; j++)
-        result = reduceArgmax(
-            result, ValueIndex{sim.readFP16(row + j * DTYPE_SIZE), j});
-      sim.writeFP16(desc->dstAddr + i * DTYPE_SIZE, result.value);
-      storeU32(sim.sram(desc->idxAddr + i * sizeof(uint32_t)), result.index);
+  case ReduceKind::ARGMAX:
+    for (uint32_t r = 0; r < p.rows; ++r) {
+      uint32_t row = p.srcAddr + r * p.cols * srcElemBytes;
+      ValueIndex best{sim.readUBElem(row, srcDt), 0u};
+      for (uint32_t c = 1; c < p.cols; ++c) {
+        best = reduceArgmax(
+            best, ValueIndex{sim.readUBElem(row + c * srcElemBytes, srcDt), c});
+      }
+      sim.writeUBElem(p.dstAddr + r * dstElemBytes, dstDt, best.value);
+      storeU32(sim.ub(p.idxAddr + r * 4u, 4), best.index);
     }
     break;
+  default:
+    ECLIPSE_ASSERT(false, "REDUCE: unsupported kind");
   }
-  default: {
-    ECLIPSE_ASSERT(false, "unsupported reduce kind");
-  }
+}
+
+void execCast(CModel &sim, const Instruction &inst) {
+  assertNoBase(inst.flags);
+  const auto &p = inst.unary;
+  DType srcDt = getSrcDType(inst.flags);
+  DType dstDt = getDstDType(inst.flags);
+  ECLIPSE_ASSERT((srcDt == DType::FP16 && dstDt == DType::FP32) ||
+                     (srcDt == DType::FP32 && dstDt == DType::FP16),
+                 "CAST: only fp16<->fp32 supported");
+  uint32_t srcBytes = dtypeBytes(srcDt);
+  uint32_t dstBytes = dtypeBytes(dstDt);
+  ECLIPSE_ASSERT(
+      !rangesOverlap(p.dstAddr, static_cast<uint64_t>(p.n) * dstBytes,
+                     p.srcAddr, static_cast<uint64_t>(p.n) * srcBytes),
+      "CAST: src and dst must not overlap");
+  for (uint32_t i = 0; i < p.n; ++i) {
+    float v = sim.readUBElem(p.srcAddr + i * srcBytes, srcDt);
+    sim.writeUBElem(p.dstAddr + i * dstBytes, dstDt, v);
   }
 }
 
 } // namespace
 
 void CModel::exec(const Instruction &inst) {
-  switch (inst.opcode) {
+  OpCode op = static_cast<OpCode>(inst.opcode);
+  switch (op) {
+  case OpCode::NOP:
+  case OpCode::SYNC:
+    break;
+  case OpCode::HALT:
+    halted_ = 1u;
+    break;
+  case OpCode::SET_EVENT: {
+    uint32_t id = inst.event.eventId;
+    ECLIPSE_ASSERT(inst.event.engine < 4u && id < NUM_EVENTS,
+                   "SET_EVENT: invalid engine/eventId");
+    ECLIPSE_ASSERT(eventState(id) == 0u,
+                   "SET_EVENT: event already set (unconsumed)");
+    setEventState(id, 1u);
+    break;
+  }
+  case OpCode::WAIT_EVENT: {
+    uint32_t id = inst.event.eventId;
+    ECLIPSE_ASSERT(inst.event.engine < 4u && id < NUM_EVENTS,
+                   "WAIT_EVENT: invalid engine/eventId");
+    ECLIPSE_ASSERT(eventState(id) == 1u,
+                   "WAIT_EVENT: waiting on unset event (deadlock)");
+    setEventState(id, 0u);
+    break;
+  }
   case OpCode::DMA_LOAD:
-    execDmaLoad(*this, inst.descPtr);
+    execDmaLoad(*this, inst);
     break;
   case OpCode::DMA_STORE:
-    execDmaStore(*this, inst.descPtr);
+    execDmaStore(*this, inst);
+    break;
+  case OpCode::MTE_LOAD:
+    execMteLoad(*this, inst);
+    break;
+  case OpCode::FIXPIPE_STORE:
+    execFixpipeStore(*this, inst);
     break;
   case OpCode::MATMUL:
-    execMatmul(*this, inst.descPtr);
+    execMatmul(*this, inst);
     break;
   case OpCode::ELEMENTWISE_ADD:
   case OpCode::ELEMENTWISE_SUB:
   case OpCode::ELEMENTWISE_MUL:
   case OpCode::ELEMENTWISE_DIV:
-    execElementwise(*this, inst.descPtr, inst.opcode);
+    execElementwise(*this, inst, op);
     break;
-  case OpCode::ACT:
-    execAct(*this, inst.descPtr);
+  case OpCode::RELU:
+  case OpCode::EXP:
+  case OpCode::RSQRT:
+  case OpCode::RCP:
+    execUnary(*this, inst, op);
     break;
   case OpCode::REDUCE:
-    execReduce(*this, inst.descPtr);
+    execReduce(*this, inst);
     break;
-  case OpCode::SYNC:
-    // cmodel 顺序执行，指令天然串行完成，SYNC 无需额外动作
+  case OpCode::CAST:
+    execCast(*this, inst);
     break;
   default:
-    ECLIPSE_ASSERT(false, "Instruction must have opcode!");
+    ECLIPSE_ASSERT(false, "CModel::exec: unknown opcode");
   }
 }

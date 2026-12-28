@@ -1,8 +1,9 @@
-# 手写 golden：一条 REDUCE kind=3 完成 [128,512] 的逐行 argmax（值 + 索引两条 DMA_STORE）。
-# 输入在 DDR_ACT_BASE（0x80000000，128KB）；输出值/索引在 0x80020000 / 0x80021000（4KB 对齐）。
-DMA_LOAD        desc=0x40000100 sram=0x10000000 ddr=0x80000000 rows=128 cols=512 srcStride=1024 dstStride=1024
+# Hand-written v0.3 golden: row-wise ARGMAX [128, 512] -> fp16 value + u32 index
+DMA_LOAD        local=0x10000000 ddr=0x80000000 rows=128 rowBytes=1024 srcStride=1024 dstStride=1024
 SYNC
-REDUCE          desc=0x40000140 dst=0x10040000 idx=0x10040200 src=0x10000000 rows=128 cols=512 kind=3
+REDUCE          dst=0x10040000 idx=0x10040200 src=0x10000000 rows=128 cols=512 kind=ARGMAX
 SYNC
-DMA_STORE       desc=0x40000180 sram=0x10040000 ddr=0x80020000 rows=128 cols=1 srcStride=2 dstStride=2
-DMA_STORE       desc=0x400001c0 sram=0x10040200 ddr=0x80021000 rows=128 cols=2 srcStride=4 dstStride=4
+DMA_STORE       local=0x10040000 ddr=0x80020000 rows=128 rowBytes=2 srcStride=2 dstStride=2
+DMA_STORE       local=0x10040200 ddr=0x80021000 rows=128 rowBytes=4 srcStride=4 dstStride=4
+SYNC
+HALT

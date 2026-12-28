@@ -26,7 +26,8 @@ void emitEwiseDdr(PatternRewriter &rewriter, Location loc, Value bigDDR,
                   Value smallDDR, Value outDDR,
                   function_ref<void(Value, Value, Value)> build) {
   Value bigSram = memref::AllocOp::create(rewriter, loc, sramTypeOf(bigDDR));
-  Value smallSram = memref::AllocOp::create(rewriter, loc, sramTypeOf(smallDDR));
+  Value smallSram =
+      memref::AllocOp::create(rewriter, loc, sramTypeOf(smallDDR));
   Value outSram = memref::AllocOp::create(rewriter, loc, sramTypeOf(outDDR));
 
   DmaLoadOp::create(rewriter, loc, bigDDR, bigSram);
@@ -65,7 +66,8 @@ public:
     Location loc = op.getLoc();
     emitEwiseSequence(rewriter, loc, op.getInputs()[0], op.getInputs()[1],
                       op.getOutputs()[0], [&](Value lhs, Value rhs, Value dst) {
-                        EclipseOpTy::create(rewriter, loc, lhs, rhs, dst);
+                        EclipseOpTy::create(rewriter, loc, lhs, rhs, dst,
+                                            FloatAttr());
                       });
     rewriter.eraseOp(op);
     return success();
@@ -212,30 +214,31 @@ public:
 
     Location loc = op.getLoc();
     BinOp kind = *bin;
-    emitEwiseSequence(rewriter, loc, op.getInputs()[bigIdx],
-                      op.getInputs()[smallIdx], op.getOutputs()[0],
-                      [&](Value lhs, Value rhs, Value dst) {
-                        switch (kind) {
-                        case BinOp::Add:
-                          EwiseAddOp::create(rewriter, loc, lhs, rhs, dst);
-                          break;
-                        case BinOp::Sub:
-                          EwiseSubOp::create(rewriter, loc, lhs, rhs, dst);
-                          break;
-                        case BinOp::Mul:
-                          EwiseMulOp::create(rewriter, loc, lhs, rhs, dst);
-                          break;
-                        case BinOp::Div:
-                          EwiseDivOp::create(rewriter, loc, lhs, rhs, dst);
-                          break;
-                        }
-                      });
+    emitEwiseSequence(
+        rewriter, loc, op.getInputs()[bigIdx], op.getInputs()[smallIdx],
+        op.getOutputs()[0], [&](Value lhs, Value rhs, Value dst) {
+          switch (kind) {
+          case BinOp::Add:
+            EwiseAddOp::create(rewriter, loc, lhs, rhs, dst, FloatAttr());
+            break;
+          case BinOp::Sub:
+            EwiseSubOp::create(rewriter, loc, lhs, rhs, dst, FloatAttr());
+            break;
+          case BinOp::Mul:
+            EwiseMulOp::create(rewriter, loc, lhs, rhs, dst, FloatAttr());
+            break;
+          case BinOp::Div:
+            EwiseDivOp::create(rewriter, loc, lhs, rhs, dst, FloatAttr());
+            break;
+          }
+        });
     rewriter.eraseOp(op);
     return success();
   }
 };
 
-/// 3D 逐元素：[B,M,N] op [B,M,N] 或 [B,M,N] op [B,M,1]（列广播），逐 batch 发一条 EWISE。
+/// 3D 逐元素：[B,M,N] op [B,M,N] 或 [B,M,N] op [B,M,1]（列广播），逐 batch
+/// 发一条 EWISE。
 class BatchedEwiseLowering : public OpRewritePattern<linalg::GenericOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
@@ -363,33 +366,34 @@ public:
     for (int64_t b = 0; b < batch; ++b) {
       Value bIdxVal = arith::ConstantIndexOp::create(rewriter, loc, b);
       Value smallBatchVal = batchBroadcast ? zeroIdx : bIdxVal;
-      Value bigTile = makeDdrTile(rewriter, loc, bigDDR, bIdxVal,
-                                  rewriter.getIndexAttr(0),
-                                  rewriter.getIndexAttr(0), rows, cols);
-      Value smallTile = makeDdrTile(
-          rewriter, loc, smallDDR, smallBatchVal, rewriter.getIndexAttr(0),
-          rewriter.getIndexAttr(0), rowBroadcast ? 1 : rows,
-          colBroadcast ? 1 : cols);
-      Value outTile = makeDdrTile(rewriter, loc, outDDR, bIdxVal,
-                                  rewriter.getIndexAttr(0),
-                                  rewriter.getIndexAttr(0), rows, cols);
-      emitEwiseDdr(rewriter, loc, bigTile, smallTile, outTile,
-                   [&](Value lhs, Value rhs, Value dst) {
-                     switch (kind) {
-                     case BinOp::Add:
-                       EwiseAddOp::create(rewriter, loc, lhs, rhs, dst);
-                       break;
-                     case BinOp::Sub:
-                       EwiseSubOp::create(rewriter, loc, lhs, rhs, dst);
-                       break;
-                     case BinOp::Mul:
-                       EwiseMulOp::create(rewriter, loc, lhs, rhs, dst);
-                       break;
-                     case BinOp::Div:
-                       EwiseDivOp::create(rewriter, loc, lhs, rhs, dst);
-                       break;
-                     }
-                   });
+      Value bigTile =
+          makeDdrTile(rewriter, loc, bigDDR, bIdxVal, rewriter.getIndexAttr(0),
+                      rewriter.getIndexAttr(0), rows, cols);
+      Value smallTile =
+          makeDdrTile(rewriter, loc, smallDDR, smallBatchVal,
+                      rewriter.getIndexAttr(0), rewriter.getIndexAttr(0),
+                      rowBroadcast ? 1 : rows, colBroadcast ? 1 : cols);
+      Value outTile =
+          makeDdrTile(rewriter, loc, outDDR, bIdxVal, rewriter.getIndexAttr(0),
+                      rewriter.getIndexAttr(0), rows, cols);
+      emitEwiseDdr(
+          rewriter, loc, bigTile, smallTile, outTile,
+          [&](Value lhs, Value rhs, Value dst) {
+            switch (kind) {
+            case BinOp::Add:
+              EwiseAddOp::create(rewriter, loc, lhs, rhs, dst, FloatAttr());
+              break;
+            case BinOp::Sub:
+              EwiseSubOp::create(rewriter, loc, lhs, rhs, dst, FloatAttr());
+              break;
+            case BinOp::Mul:
+              EwiseMulOp::create(rewriter, loc, lhs, rhs, dst, FloatAttr());
+              break;
+            case BinOp::Div:
+              EwiseDivOp::create(rewriter, loc, lhs, rhs, dst, FloatAttr());
+              break;
+            }
+          });
     }
 
     rewriter.eraseOp(op);
@@ -400,12 +404,11 @@ public:
 } // namespace
 
 void populateEwiseLowering(RewritePatternSet &patterns) {
-  patterns
-      .add<EwiseLowering<linalg::AddOp, EwiseAddOp>,
-           EwiseLowering<linalg::SubOp, EwiseSubOp>,
-           EwiseLowering<linalg::MulOp, EwiseMulOp>,
-           EwiseLowering<linalg::DivOp, EwiseDivOp>, EwiseBroadcastLowering,
-           BatchedEwiseLowering>(patterns.getContext());
+  patterns.add<EwiseLowering<linalg::AddOp, EwiseAddOp>,
+               EwiseLowering<linalg::SubOp, EwiseSubOp>,
+               EwiseLowering<linalg::MulOp, EwiseMulOp>,
+               EwiseLowering<linalg::DivOp, EwiseDivOp>, EwiseBroadcastLowering,
+               BatchedEwiseLowering>(patterns.getContext());
 }
 
 } // namespace mlir::eclipse

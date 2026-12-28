@@ -128,7 +128,7 @@ def compile_mlir(mlir, easm, layout):
 
 
 def parse_stores(easm):
-    """按程序顺序返回每条 DMA_STORE 的 (ddr 地址, 字节数)；cols 以 2 字节为单位。"""
+    """按程序顺序返回每条 DMA_STORE 的 (ddr 地址, 字节数)。"""
     stores = []
     with open(easm) as f:
         for line in f:
@@ -136,7 +136,7 @@ def parse_stores(easm):
                 continue
             fields = dict(t.split("=", 1) for t in line.split() if "=" in t)
             stores.append((int(fields["ddr"], 16),
-                           int(fields["rows"]) * int(fields["cols"]) * 2))
+                           int(fields["rows"]) * int(fields["rowBytes"])))
     return stores
 
 
@@ -255,6 +255,16 @@ def main():
                 val, idx = parse_stores(easm)
                 dumps = [(val[0], val[1], os.path.join(data_dir, "val.raw")),
                          (idx[0], idx[1], os.path.join(data_dir, "idx.raw"))]
+            if not dumps and case["op"] == "matmul":
+                stores = parse_stores(easm)
+                out_bytes = case["M"] * case["N"] * 2
+                if stores and stores[-1][1] < out_bytes:
+                    last_ddr = stores[-1][0]
+                    base_ddr = min(
+                        addr for addr, _ in stores
+                        if last_ddr - out_bytes < addr <= last_ddr
+                    )
+                    dumps = [(base_ddr, out_bytes, out_raw)]
             cycle = run_sim(easm, out_raw, inputs, dumps)
             # argmax 的对拍输入是值 dump（--dump 时不再写 out.raw）
             c_raw = dumps[0][2] if dumps else out_raw

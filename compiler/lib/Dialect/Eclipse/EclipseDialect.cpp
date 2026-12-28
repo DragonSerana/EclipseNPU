@@ -9,7 +9,7 @@ using namespace mlir::eclipse;
 
 #include "EclipseOpsEnums.cpp.inc"
 
-static void printPrintHex(OpAsmPrinter &p, SramOp op, IntegerAttr addr) {
+static void printPrintHex(OpAsmPrinter &p, BufOp op, IntegerAttr addr) {
   p << llvm::format("0x%x", addr.getValue().getZExtValue());
 }
 

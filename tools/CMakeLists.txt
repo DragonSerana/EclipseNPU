@@ -8,6 +8,7 @@ add_executable(eclipse-run-o3
   ${CMAKE_SOURCE_DIR}/runtime/lib/cmodel.cpp
   ${CMAKE_SOURCE_DIR}/runtime/lib/cmodel_exec.cpp
   ${CMAKE_SOURCE_DIR}/runtime/lib/cmodel_cycles.cpp
+  ${CMAKE_SOURCE_DIR}/runtime/lib/easm_loader.cpp
   ${CMAKE_SOURCE_DIR}/runtime/lib/simulator.cpp
 )
 target_include_directories(eclipse-run-o3 PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/runtime/include)

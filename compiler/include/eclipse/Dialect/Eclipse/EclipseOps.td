@@ -6,147 +6,85 @@ include "mlir/IR/OpBase.td"
 
 def Eclipse_Dialect : Dialect {
   let name = "eclipse";
-  let summary = "Eclipse NPU Dialect";
+  let summary = "Eclipse NPU Dialect (v0.3)";
   let cppNamespace = "::mlir::eclipse";
 }
 
 class Eclipse_Op<string mnemonic, list<Trait> traits = []>
     : Op<Eclipse_Dialect, mnemonic, traits>;
 
-// 与 EclipseConstants.h 保持同步：0 = SRAM，1 = DDR。
-def Eclipse_SRAMMemRef : ConfinedType<
+// Memory spaces (aligned with EclipseConstants.h):
+//   0 = UB, 1 = DDR, 2 = L0A, 3 = L0B, 4 = L0C
+def Eclipse_UBMemRef : ConfinedType<
+    MemRefRankOf<[AnyTypeOf<[F16, F32]>], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 0">],
+    "2D f16/f32 memref in UB", "::mlir::MemRefType">;
+
+def Eclipse_UBFp16MemRef : ConfinedType<
     MemRefRankOf<[F16], [2]>,
     [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 0">],
-    "2D f16 memref in SRAM", "::mlir::MemRefType">;
+    "2D f16 memref in UB", "::mlir::MemRefType">;
 
-def Eclipse_DDRMemRef : ConfinedType<
-    MemRefRankOf<[F16], [2]>,
-    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 1">],
-    "2D f16 memref in DDR", "::mlir::MemRefType">;
-
-// DMA 搬的是字节，不区分元素语义：ARGMAX 的 i32 索引数组也要能过 DMA
-def Eclipse_SRAMTransferMemRef : ConfinedType<
-    MemRefRankOf<[AnyTypeOf<[F16, I32]>], [2]>,
+def Eclipse_UBIndexMemRef : ConfinedType<
+    MemRefRankOf<[I32], [2]>,
     [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 0">],
-    "2D f16/i32 memref in SRAM", "::mlir::MemRefType">;
+    "2D i32 memref in UB", "::mlir::MemRefType">;
+
+def Eclipse_UBTransferMemRef : ConfinedType<
+    MemRefRankOf<[AnyTypeOf<[F16, F32, I32]>], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 0">],
+    "2D f16/f32/i32 memref in UB", "::mlir::MemRefType">;
 
 def Eclipse_DDRTransferMemRef : ConfinedType<
-    MemRefRankOf<[AnyTypeOf<[F16, I32]>], [2]>,
+    MemRefRankOf<[AnyTypeOf<[F16, F32, I32]>], [2]>,
     [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 1">],
-    "2D f16/i32 memref in DDR", "::mlir::MemRefType">;
+    "2D f16/f32/i32 memref in DDR", "::mlir::MemRefType">;
 
-def Eclipse_ActKind_RELU : I32EnumAttrCase<"RELU", 0, "relu">;
-def Eclipse_ActKind_EXP : I32EnumAttrCase<"EXP", 1, "exp">;
-def Eclipse_ActKind_RSQRT : I32EnumAttrCase<"RSQRT", 2, "rsqrt">;
-def Eclipse_ActKind_SILU : I32EnumAttrCase<"SILU", 3, "silu">;
-def Eclipse_ActKindAttr : I32EnumAttr<"ActKind", "Eclipse activation kind",
-    [Eclipse_ActKind_RELU, Eclipse_ActKind_EXP, Eclipse_ActKind_RSQRT,
-     Eclipse_ActKind_SILU]> {
+def Eclipse_L0AMemRef : ConfinedType<
+    MemRefRankOf<[F16], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 2">],
+    "2D f16 memref in L0A", "::mlir::MemRefType">;
+
+def Eclipse_L0BMemRef : ConfinedType<
+    MemRefRankOf<[F16], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 3">],
+    "2D f16 memref in L0B", "::mlir::MemRefType">;
+
+def Eclipse_L0CMemRef : ConfinedType<
+    MemRefRankOf<[F32], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 4">],
+    "2D f32 memref in L0C", "::mlir::MemRefType">;
+
+def Eclipse_L0ABMemRef : ConfinedType<
+    MemRefRankOf<[F16], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 2 || "
+           "llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 3">],
+    "2D f16 memref in L0A or L0B", "::mlir::MemRefType">;
+
+def Eclipse_LocalLoadDstMemRef : ConfinedType<
+    MemRefRankOf<[AnyTypeOf<[F16, F32, I32]>], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 0 || "
+           "llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 2 || "
+           "llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 3">],
+    "2D memref in UB/L0A/L0B", "::mlir::MemRefType">;
+
+def Eclipse_OnChipMemRef : ConfinedType<
+    MemRefRankOf<[AnyTypeOf<[F16, F32, I32]>], [2]>,
+    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 0 || "
+           "llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 2 || "
+           "llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 3 || "
+           "llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 4">],
+    "2D memref in UB/L0A/L0B/L0C", "::mlir::MemRefType">;
+
+// Enumerations
+def Eclipse_EngineId_DMA : I32EnumAttrCase<"DMA", 0, "dma">;
+def Eclipse_EngineId_MTE : I32EnumAttrCase<"MTE", 1, "mte">;
+def Eclipse_EngineId_CUBE : I32EnumAttrCase<"CUBE", 2, "cube">;
+def Eclipse_EngineId_VEC : I32EnumAttrCase<"VEC", 3, "vec">;
+def Eclipse_EngineIdAttr : I32EnumAttr<"EngineId", "Eclipse engine id",
+    [Eclipse_EngineId_DMA, Eclipse_EngineId_MTE,
+     Eclipse_EngineId_CUBE, Eclipse_EngineId_VEC]> {
   let cppNamespace = "::mlir::eclipse";
-}
-
-def Eclipse_DmaLoadOp : Eclipse_Op<"dma_load"> {
-  let summary = "Copy a 2D tile from DDR to SRAM";
-  let description = [{
-    `eclipse.dma_load` corresponds to the DMA_LOAD instruction in the ISA.
-    It copies a 2D subview from DDR into a packed buffer in SRAM.
-    `dst` must be in memory_space 0 (SRAM), and `src` must be in memory_space 1 (DDR).
-    The rows/cols/stride are derived from the shape and stride of the memrefs.
-    The actual addresses are determined at later allocate/easm phases.
-  }];
-
-  let arguments = (ins
-    Eclipse_DDRTransferMemRef:$src,
-    Eclipse_SRAMTransferMemRef:$dst
-  );
-
-  let results = (outs);
-
-  let hasVerifier = 1;
-
-  let assemblyFormat = "$dst `,` $src attr-dict `:` type($dst) `,` type($src)";
-}
-
-def Eclipse_DmaStoreOp : Eclipse_Op<"dma_store"> {
-  let summary = "Copy a 2D tile from SRAM to DDR";
-  let description = [{
-    `eclipse.dma_store` corresponds to the DMA_STORE instruction in the ISA.
-    It copies a packed tile from SRAM into a 2D subview in DDR.
-    `src` must be in memory_space 0 (SRAM), and `dst` must be in memory_space 1 (DDR).
-    The rows/cols/stride are derived from the shape and stride of the memrefs.
-    The actual addresses are determined at later allocate/easm phases.
-  }];
-
-  let arguments = (ins
-    Eclipse_SRAMTransferMemRef:$src,
-    Eclipse_DDRTransferMemRef:$dst
-  );
-
-  let results = (outs);
-
-  let hasVerifier = 1;
-
-  let assemblyFormat = "$dst `,` $src attr-dict `:` type($dst) `,` type($src)";
-}
-
-def Eclipse_MatmulOp : Eclipse_Op<"matmul"> {
-  let summary = "Eclipse NPU matrix multiply";
-  let description = [{
-    `eclipse.matmul` corresponds to the MATMUL instruction in the ISA.
-    It computes `dst = lhs * rhs` (or accumulates into `dst` when
-    `accumulate` is true).  All operands are SRAM memrefs; the shapes must be
-    lhs(MxK), rhs(KxN), dst(MxN).
-  }];
-
-  let arguments = (ins
-    Eclipse_SRAMMemRef:$lhs,
-    Eclipse_SRAMMemRef:$rhs,
-    Eclipse_SRAMMemRef:$dst,
-    BoolAttr:$accumulate,
-    DefaultValuedAttr<BoolAttr, "false">:$transA,
-    DefaultValuedAttr<BoolAttr, "false">:$transB
-  );
-
-  let results = (outs);
-
-  let hasVerifier = 1;
-
-  let assemblyFormat = "$lhs `,` $rhs `,` $dst attr-dict `:` type($lhs) `,` type($rhs) `,` type($dst)";
-}
-
-class Eclipse_EwiseOp<string mnemonic>
-    : Eclipse_Op<mnemonic> {
-  let arguments = (ins Eclipse_SRAMMemRef:$lhs, Eclipse_SRAMMemRef:$rhs,
-                       Eclipse_SRAMMemRef:$dst);
-  let hasVerifier = 1;
-  let assemblyFormat = "$lhs `,` $rhs `,` $dst attr-dict `:` type($lhs) `,` type($rhs) `,` type($dst)";
-}
-
-def Eclipse_EwiseAddOp : Eclipse_EwiseOp<"elementwise_add">;
-def Eclipse_EwiseSubOp : Eclipse_EwiseOp<"elementwise_sub">;
-def Eclipse_EwiseMulOp : Eclipse_EwiseOp<"elementwise_mul">;
-def Eclipse_EwiseDivOp : Eclipse_EwiseOp<"elementwise_div">;
-
-def Eclipse_ActOp : Eclipse_Op<"act"> {
-  let summary = "Eclipse NPU activation";
-  let description = [{
-    `eclipse.act` corresponds to the ACT instruction in the ISA.
-    It applies the activation selected by `kind` to `n` fp16 elements:
-    `dst = act(src)`.  Both operands are SRAM memrefs with the same shape.
-    v0.1 only supports RELU (kind = 0).
-  }];
-
-  let arguments = (ins
-    Eclipse_SRAMMemRef:$src,
-    Eclipse_SRAMMemRef:$dst,
-    Eclipse_ActKindAttr:$kind
-  );
-
-  let results = (outs);
-
-  let hasVerifier = 1;
-
-  let assemblyFormat = "$src `,` $dst `{` `kind` `=` $kind `}` attr-dict `:` type($src) `,` type($dst)";
 }
 
 def Eclipse_ReduceKind_MAX : I32EnumAttrCase<"MAX", 0, "max">;
@@ -159,64 +97,167 @@ def Eclipse_ReduceKindAttr : I32EnumAttr<"ReduceKind", "Eclipse reduce kind",
   let cppNamespace = "::mlir::eclipse";
 }
 
-// REDUCE_ARGMAX 吐出来的索引是 u32，所以要一个 i32 的 SRAM 类型
-def Eclipse_SRAMIndexMemRef : ConfinedType<
-    MemRefRankOf<[I32], [2]>,
-    [CPred<"llvm::cast<::mlir::MemRefType>($_self).getMemorySpaceAsInt() == 0">],
-    "2D i32 memref in SRAM", "::mlir::MemRefType">;
-
-def Eclipse_ReduceOp : Eclipse_Op<"reduce"> {
-  let summary = "Eclipse NPU row-wise reduction";
-  let description = [{
-    `eclipse.reduce` corresponds to the REDUCE instruction in the ISA.
-    It folds every row of `src` ([rows, cols]) into one value,
-    `dst[r, 0] = fold(src[r, 0..cols))`, so `dst` is [rows, 1].
-    `kind` selects the fold: max / sum / square_sum / argmax.
-    `kind = argmax` additionally writes the index of the first maximum into
-    `idx` ([rows, 1], i32); the other kinds must not carry `idx`.
-  }];
-
-  let arguments = (ins
-    Eclipse_SRAMMemRef:$src,
-    Eclipse_SRAMMemRef:$dst,
-    Optional<Eclipse_SRAMIndexMemRef>:$idx,
-    Eclipse_ReduceKindAttr:$kind
-  );
-
-  let results = (outs);
-
-  let hasVerifier = 1;
-
-  let assemblyFormat = "$src `,` $dst (`,` $idx^)? `{` `kind` `=` $kind `}` attr-dict `:` type($src) `,` type($dst) (`,` type($idx)^)?";
-}
-
+// ============================================================================
+// Control & sync ops
+// ============================================================================
 def Eclipse_SyncOp : Eclipse_Op<"sync"> {
-  let summary = "Eclipse NPU fence";
-  let description = [{
-    `eclipse.sync` corresponds to the SYNC instruction in the ISA.  It is a
-    fence that waits for all previously issued instructions to finish.
-  }];
-
+  let summary = "Eclipse NPU global barrier";
   let arguments = (ins);
   let results = (outs);
-
   let hasVerifier = 1;
   let assemblyFormat = "attr-dict";
 }
 
-def Eclipse_SramOp : Eclipse_Op<"sram"> {
-  let summary = "Declare an SRAM buffer at a fixed address";
-  let description = [{
-    `eclipse.sram` represents a fixed-address SRAM buffer produced by
-    `eclipse-allocate`. It returns a memref in memory_space 0.
-  }];
+def Eclipse_SetEventOp : Eclipse_Op<"set_event"> {
+  let summary = "Signal hardware event at tail of engine queue";
+  let arguments = (ins Eclipse_EngineIdAttr:$engine, I32Attr:$event);
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = "`engine` `=` $engine `,` `event` `=` $event attr-dict";
+}
 
+def Eclipse_WaitEventOp : Eclipse_Op<"wait_event"> {
+  let summary = "Wait on hardware event at head of engine queue";
+  let arguments = (ins Eclipse_EngineIdAttr:$engine, I32Attr:$event);
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = "`engine` `=` $engine `,` `event` `=` $event attr-dict";
+}
+
+// ============================================================================
+// DMA ops (byte-addressed 2D transfers)
+// ============================================================================
+def Eclipse_DmaLoadOp : Eclipse_Op<"dma_load"> {
+  let summary = "Copy a 2D tile from DDR to UB/L0A/L0B";
+  let arguments = (ins
+    Eclipse_DDRTransferMemRef:$src,
+    Eclipse_LocalLoadDstMemRef:$dst
+  );
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = "$dst `,` $src attr-dict `:` type($dst) `,` type($src)";
+}
+
+def Eclipse_DmaStoreOp : Eclipse_Op<"dma_store"> {
+  let summary = "Copy a 2D tile from UB to DDR";
+  let arguments = (ins
+    Eclipse_UBTransferMemRef:$src,
+    Eclipse_DDRTransferMemRef:$dst
+  );
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = "$dst `,` $src attr-dict `:` type($dst) `,` type($src)";
+}
+
+// ============================================================================
+// MTE / Fixpipe ops
+// ============================================================================
+def Eclipse_MteLoadOp : Eclipse_Op<"mte_load"> {
+  let summary = "Reorder ND fp16 tile from UB into 16x16 fractal L0A/L0B";
+  let arguments = (ins
+    Eclipse_UBFp16MemRef:$src,
+    Eclipse_L0ABMemRef:$dst,
+    DefaultValuedAttr<BoolAttr, "false">:$transpose
+  );
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = "$dst `,` $src attr-dict `:` type($dst) `,` type($src)";
+}
+
+def Eclipse_FixpipeStoreOp : Eclipse_Op<"fixpipe_store"> {
+  let summary = "Write L0C fp32 fractal tile to UB (fp16/fp32, optional bias/relu)";
+  let arguments = (ins
+    Eclipse_L0CMemRef:$src,
+    Eclipse_UBMemRef:$dst,
+    Optional<Eclipse_UBMemRef>:$bias,
+    DefaultValuedAttr<BoolAttr, "false">:$relu
+  );
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = "$dst `,` $src (`,` `bias` `=` $bias^)? attr-dict `:` type($dst) `,` type($src) (`,` type($bias)^)?";
+}
+
+// ============================================================================
+// Cube op (L0A x L0B -> L0C, no transpose)
+// ============================================================================
+def Eclipse_MatmulOp : Eclipse_Op<"matmul"> {
+  let summary = "Eclipse NPU L0 matrix multiply (fp16 -> fp32 L0C)";
+  let arguments = (ins
+    Eclipse_L0AMemRef:$lhs,
+    Eclipse_L0BMemRef:$rhs,
+    Eclipse_L0CMemRef:$dst,
+    BoolAttr:$accumulate
+  );
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = "$lhs `,` $rhs `,` $dst attr-dict `:` type($lhs) `,` type($rhs) `,` type($dst)";
+}
+
+// ============================================================================
+// VU ops (UB only, fp16 or fp32)
+// ============================================================================
+class Eclipse_EwiseOp<string mnemonic> : Eclipse_Op<mnemonic> {
+  let arguments = (ins
+    Eclipse_UBMemRef:$lhs,
+    Optional<Eclipse_UBMemRef>:$rhs,
+    Eclipse_UBMemRef:$dst,
+    OptionalAttr<F32Attr>:$imm
+  );
+  let hasVerifier = 1;
+  let assemblyFormat = "$lhs (`,` $rhs^)? `,` $dst attr-dict `:` type($lhs) (`,` type($rhs)^)? `,` type($dst)";
+}
+
+def Eclipse_EwiseAddOp : Eclipse_EwiseOp<"elementwise_add">;
+def Eclipse_EwiseSubOp : Eclipse_EwiseOp<"elementwise_sub">;
+def Eclipse_EwiseMulOp : Eclipse_EwiseOp<"elementwise_mul">;
+def Eclipse_EwiseDivOp : Eclipse_EwiseOp<"elementwise_div">;
+
+class Eclipse_UnaryOp<string mnemonic> : Eclipse_Op<mnemonic> {
+  let arguments = (ins
+    Eclipse_UBMemRef:$src,
+    Eclipse_UBMemRef:$dst
+  );
+  let hasVerifier = 1;
+  let assemblyFormat = "$src `,` $dst attr-dict `:` type($src) `,` type($dst)";
+}
+
+def Eclipse_ReluOp  : Eclipse_UnaryOp<"relu">;
+def Eclipse_ExpOp   : Eclipse_UnaryOp<"exp">;
+def Eclipse_RsqrtOp : Eclipse_UnaryOp<"rsqrt">;
+def Eclipse_RcpOp   : Eclipse_UnaryOp<"rcp">;
+
+def Eclipse_ReduceOp : Eclipse_Op<"reduce"> {
+  let summary = "Eclipse NPU row-wise reduction";
+  let arguments = (ins
+    Eclipse_UBMemRef:$src,
+    Eclipse_UBMemRef:$dst,
+    Optional<Eclipse_UBIndexMemRef>:$idx,
+    Eclipse_ReduceKindAttr:$kind
+  );
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = "$src `,` $dst (`,` $idx^)? `{` `kind` `=` $kind `}` attr-dict `:` type($src) `,` type($dst) (`,` type($idx)^)?";
+}
+
+def Eclipse_CastOp : Eclipse_Op<"cast"> {
+  let summary = "Eclipse NPU precision cast (fp16 <-> fp32 in UB)";
+  let arguments = (ins
+    Eclipse_UBMemRef:$src,
+    Eclipse_UBMemRef:$dst
+  );
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = "$src `,` $dst attr-dict `:` type($src) `,` type($dst)";
+}
+
+// ============================================================================
+// Fixed-address on-chip buffer declaration (UB / L0A / L0B / L0C)
+// ============================================================================
+def Eclipse_BufOp : Eclipse_Op<"buf"> {
+  let summary = "Declare an on-chip buffer (UB/L0A/L0B/L0C) at a fixed address";
   let arguments = (ins I32Attr:$addr);
-  let results = (outs AnyTypeOf<[Eclipse_SRAMMemRef, Eclipse_SRAMIndexMemRef]>:$buffer);
-
+  let results = (outs Eclipse_OnChipMemRef:$buffer);
   let assemblyFormat = "custom<PrintHex>($addr) attr-dict `:` type($buffer)";
 }
 
-
 #endif // ECLIPSE_OPS
-
