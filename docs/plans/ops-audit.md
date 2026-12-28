@@ -263,7 +263,7 @@
 | --- | --- | --- |
 | 卷积中心整套流水（CDMA/CBUF/CMAC/PDP/CDP） | 主线无卷积 | 全部不建；CNN 是可选项，LLM 跑通后按兴趣 |
 | 无 GEMM/REDUCE/transpose | LLM 主力算子缺位 | MATMUL 一等公民、REDUCE{MAX,SUM,SQUARE_SUM,ARGMAX}、transA/transB（§4.3/§4.4） |
-| host 直配寄存器、算子库形态、编译器弱 | 长尾算子痛苦、融合受限——正是我们自己公司的日常 | linalg 入口 + 编译器生成一切 |
+| host 直配寄存器、算子库形态、编译器弱 | 长尾算子支持弱、融合受限 | linalg 入口 + 编译器生成一切 |
 | weight-stationary 阵列（权重驻留 MAC 单元） | 阵列内权重广播网络复杂 | output-stationary 16×16（`docs/spec/hardware.md` §3.4 敲定），权重复用靠 DMA tiling |
 
 ### 7.4 LLM 时代业内有、我们还没有的（记录成决策点，不慌）
@@ -272,8 +272,8 @@
 | --- | --- | --- |
 | decode M=1 GEMV 模式 | 专设瘦矩阵/行广播路径 | H3.5 波形量化决策（§5、`docs/spec/hardware.md` §3.4） |
 | 权重流式带宽（LLM 推理是 memory-bound，权重 DMA 是主角）+ int8/W4 量化 | LLM 推理标配 | H4 roofline 出数字；int8 后置已记录 |
-| 大片上 SRAM | LLM 芯片 MB 级（Groq LPU 百 MB 级、TPU VMEM 几十 MB） | 512KB 靠 tiling 兜底——写进 roofline 叙事，是故事不是缺陷 |
-| 互联/多卡 | 规模化推理标配（NVLink/ethernet） | 远期可选项（roadmap 已记）；岗位 gap 用 DeepEP/NCCL 阅读线补 |
+| 大片上 SRAM | LLM 芯片 MB 级（Groq LPU 百 MB 级、TPU VMEM 几十 MB） | 512KB 靠 tiling 兜底，可在 roofline 分析中量化片上容量对访存的影响 |
+| 互联/多卡 | 规模化推理标配（NVLink/ethernet） | 远期可选项（见 roadmap） |
 
 ## 8. v0.2 定稿（2026-12）：逐条兑现与延后
 

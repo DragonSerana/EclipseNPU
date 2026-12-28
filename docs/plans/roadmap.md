@@ -2,9 +2,9 @@
 
 ## 1. 项目定位与目标
 
-这是一个面向 **AI 编译器 / 算子开发** 求职的个人全栈 NPU 项目：从零设计指令集（ISA）、MLIR 编译器、C++ 周期模拟器和 SystemVerilog RTL，最终跑通 **Qwen2.5-0.5B**（prefill + decode）并与 PyTorch 对拍。
+EclipseNPU 是一个从零设计的全栈 NPU 项目：包含指令集（ISA）、MLIR 编译器、C++ 周期模拟器和 SystemVerilog RTL，目标是在自研硬件架构上端到端跑通 **Qwen2.5-0.5B**（prefill + decode）并与 PyTorch 对拍。
 
-- **为什么同时做完整 RTL**：写好算子和编译器必须吃透底层硬件（bank 冲突、端口仲裁、流水延迟、双缓冲、尾块利用率）。RTL 代码由 AI 按模块规格起草、我逐模块读懂并验收，把真实硬件约束直接用到编译器优化里。
+- **软硬件协同目标**：同步实现完整 RTL，以真实的 bank 冲突、端口仲裁、流水延迟、双缓冲与尾块利用率约束指导编译器与算子优化。
 - **干净切换原则**：v0.2 已完成 24 层 Qwen2.5-0.5B 端到端，通过 `git tag v0.2-qwen-e2e` 永久存档。v0.3 **不背历史兼容包袱**，直接做纯净单通路（定长 32B 指令包 + `UB → MTE → L0 → Cube → Fixpipe → UB`），避免旧设计拖累 RTL 和编译器复杂度。
 - **验收原则**：所有数值结果一律和 PyTorch / fp64 参考对拍（容差见 `docs/spec/accuracy.md`），不为了过测试放宽容差。
 - **配套规格**：指令集见 `docs/spec/isa.md`，硬件结构与 RTL 规范见 `docs/spec/hardware.md`，算子审计见 `docs/plans/ops-audit.md`。
@@ -62,9 +62,9 @@ python3 tools/layer_fused_check.py  # Qwen 单层融合 PASS
 
 ### 阶段 3：纯净单通路 RTL 实现与逐模块对拍
 
-按模块从底往上推进。**节奏约定**：每次只推一个子系统——先确认模拟器对应逻辑就绪 → AI 写 RTL 与单测 → 我逐行读懂代码 → 全部通过 `docs/spec/hardware.md` §5.2 的四项检查后再进下一块。因为不背 v0.2 兼容，每个模块只实现唯一一条干净数据通路。
+按模块从底往上推进：每个子系统在确认模拟器对应逻辑就绪后完成 RTL 实现与单测，并全部通过 `docs/spec/hardware.md` §5.2 的四项检查再进入下一模块。因为不背 v0.2 兼容，每个模块只实现唯一一条干净数据通路。
 
-**必须完全吃透的核心硬件模块**：`UB` 32-bank 3 端口仲裁、`L0A/L0B/L0C`（16×16 分形排布）、带重排与转置的 `MTE`、纯按字节异步 `DMA`、`16×16 Cube`、基础 `VU`（EWISE / 归约 / 64 项 LUT SFU / CAST）、以及跨引擎事件同步。
+**核心硬件模块**：`UB` 32-bank 3 端口仲裁、`L0A/L0B/L0C`（16×16 分形排布）、带重排与转置的 `MTE`、纯按字节异步 `DMA`、`16×16 Cube`、基础 `VU`（EWISE / 归约 / 64 项 LUT SFU / CAST）、以及跨引擎事件同步。
 
 1. **基础单元与浮点算术（`rtl/common/`）**：`skid_buf`、`sync_fifo`、流水化 `fp16×fp16→fp32` 乘加、fp32 RNE 加法器、fp32→fp16 RNE 转换、比较器（NaN 优先、`+0 > -0`）；与 `runtime/include/dtype.h` 全边界逐 bit 一致。
 2. **片上存储与 MTE/Fixpipe（`rtl/mem/`、`rtl/dma/mte_fixpipe.sv`）**：512KB 32-bank `UB` + 3 端口固定优先级仲裁器（`DMA > MTE > VU`，无 Cube 端口）、`L0A / L0B / L0C`、`mte_fixpipe`（64B/拍，支持 `ND → 16×16` 分形重排与转置，以及 `fp32→fp16 / fp32` 写回）。验收：行距 128（16 路冲突）vs 行距 129（0 冲突）压测下，bank 冲突停顿拍数与模拟器精确一致。

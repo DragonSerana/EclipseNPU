@@ -1,6 +1,6 @@
-# 交接：EclipseNPU 当前状态
+# EclipseNPU 当前状态速查
 
-> 给新开对话用的精简说明，读完这份再按需看对应规格即可。
+> 项目当前架构、基线测试与阶段进度的精简总览。
 > 核心文档：
 > - 计划与进度：`docs/plans/roadmap.md`
 > - 指令集：`docs/spec/isa.md`
@@ -9,17 +9,11 @@
 
 ---
 
-## 1. 项目一句话与协作约定
+## 1. 项目概览与架构约定
 
-- **项目**：个人求职项目（主攻 **AI 编译器 / 算子开发**），从零做 NPU 的 ISA + MLIR 编译器 + C++ 模拟器 + SystemVerilog RTL，跑通 **Qwen2.5-0.5B** 并和 PyTorch 对拍。保留完整 RTL 是为了吃透底层硬件规律，反哺算子与编译器优化。
-- **沟通风格**：中文，短、直接、说人话；**禁止**堆 AI 套话（如“唯一真相/硬门禁/双轨/底座/锚点”）。
+- **定位**：从零设计的全栈 NPU 项目（ISA + MLIR 编译器 + C++ 架构模拟器 + SystemVerilog RTL），目标是在自研硬件架构上端到端跑通 **Qwen2.5-0.5B** 并与 PyTorch 对拍，用真实微架构约束指导编译器与算子优化。
 - **干净切换约定（v0.3 不背 v0.2 兼容）**：阶段 1（v0.2 跑通完整 24 层 Qwen2.5-0.5B）已通过 `git tag v0.2-qwen-e2e` 永久存档。v0.3 采用 **定长 32 字节指令包**（无 `descPtr`，`.easm` 去掉 `desc=0x...`）与 **纯净 `UB → MTE → L0 → Cube → Fixpipe → UB` 单通路**（`UB` 只接 `DMA / MTE / VU`，`Cube` 只接 `L0A/L0B/L0C`），不保留 `11536` 旧串行模式、旧 `UB` 兼容通路或 `SILU` 指令。
 - **统一命名与关键约定**：片上存储叫 `UB`（512KB）、`L0A / L0B / L0C`（16×16 分形排布）；搬运叫 `DMA`（纯按字节 `rowBytes` + 预留 `dtype`）、`MTE / Fixpipe`（`MTE_LOAD` 做 `ND → 16×16` 重排/转置，`FIXPIPE_STORE` 支持写回 fp16/fp32）；计算叫 `TU / Cube`（fp16）、`VU`（支持 fp16/fp32 + `CAST` + 立即数，SFU 只留 `EXP/RSQRT/RCP`，`SILU` 由编译器拼接）；控制叫 `Scalar Frontend / Sequencer`（8 个只读基址寄存器 `base[0..7]`，发射时锁存，无分支跳转）；同步只留 `SYNC` + `SET_EVENT / WAIT_EVENT`；硬件结构体禁 `bool`（统一 `uint32_t flags`）；模拟器功能层与事件驱动时序层严格分离（`--no-overlap` 作串行对照）。
-- **分工与节奏**：
-  - 编译器 / 算子 / 模拟器主线：先讲清楚目标和思路，由用户自己实现，AI 负责看问题和 review。
-  - RTL：由 AI 按 `docs/spec/hardware.md` 写模块和单测，**每次只推一个小模块**，用户逐行读懂并验收。
-  - 代码里少写注释（用户自己补）；大范围改动先问一句；重要结论要及时回填文档。
-  - `docs/notes/knowledge/` 是用户自己的学习笔记，**不要改**。
 
 ---
 
@@ -84,5 +78,5 @@ tools/         eclipse-run、权重转换、DDR 布局、对拍脚本、hazard �
 tests/         lit 测试（lit/）、基准（golden/）、端到端用例（e2e/）
 docs/spec/     isa.md、accuracy.md、hardware.md
 docs/plans/    roadmap.md、h3-plan.md、ops-audit.md
-docs/notes/    design/、knowledge/（用户笔记，不要动）
+docs/notes/    design/、knowledge/（技术笔记与知识整理）
 ```

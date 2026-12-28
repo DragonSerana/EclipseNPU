@@ -6,11 +6,11 @@
 
 ## 固定的版本
 
-- LLVM/MLIR 源码：`/home/serana/mlir/llvm-project`
+- LLVM/MLIR 源码：`<LLVM_SRC>`
 - commit：`a67efda258fa73c7b6b915fb31b8412b800a15e9`
-- install 路径：`/home/serana/mlir/llvm-project/install`
-- FileCheck：`/home/serana/mlir/llvm-project/build/bin/FileCheck`
-- clang-format：`/home/serana/mlir/llvm-project/install/bin/clang-format`
+- install 路径：`<LLVM_SRC>/install`
+- FileCheck：`<LLVM_SRC>/build/bin/FileCheck`
+- clang-format：`<LLVM_SRC>/install/bin/clang-format`
 - lit：`~/.local/bin/lit`
 
 ## 决策（2026-12 定稿）
