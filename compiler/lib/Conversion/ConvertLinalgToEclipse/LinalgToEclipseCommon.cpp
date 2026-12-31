@@ -42,7 +42,8 @@ Value makeDdrTile(PatternRewriter &rewriter, Location loc, Value root,
   offsets = {r0, c0};
   sizes = {rewriter.getIndexAttr(rows), rewriter.getIndexAttr(cols)};
   strides = {rewriter.getIndexAttr(1), rewriter.getIndexAttr(1)};
-  return memref::SubViewOp::create(rewriter, loc, root, offsets, sizes, strides);
+  return memref::SubViewOp::create(rewriter, loc, root, offsets, sizes,
+                                   strides);
 }
 
 } // namespace mlir::eclipse

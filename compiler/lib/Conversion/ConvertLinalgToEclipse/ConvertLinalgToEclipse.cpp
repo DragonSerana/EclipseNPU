@@ -34,10 +34,10 @@ public:
     populateLinalgToEclipsePatterns(patterns);
 
     ConversionTarget target(getContext());
-    target.addLegalDialect<EclipseDialect, arith::ArithDialect,
-                           func::FuncDialect, memref::MemRefDialect,
-                           scf::SCFDialect, tensor::TensorDialect,
-                           math::MathDialect>();
+    target
+        .addLegalDialect<EclipseDialect, arith::ArithDialect, func::FuncDialect,
+                         memref::MemRefDialect, scf::SCFDialect,
+                         tensor::TensorDialect, math::MathDialect>();
     target.addIllegalDialect<linalg::LinalgDialect>();
 
     if (failed(applyPartialConversion(getOperation(), target,

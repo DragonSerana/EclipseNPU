@@ -19,12 +19,19 @@ static const int DEPTH = 128;
 
 static Vbank_mem *top;
 
-static void tick() { top->clk = 0; top->eval(); }
-static void edge() { top->clk = 1; top->eval(); }
+static void tick() {
+  top->clk = 0;
+  top->eval();
+}
+static void edge() {
+  top->clk = 1;
+  top->eval();
+}
 
 // 把 32 个读地址都设成 off，过一个沿，然后逐项对期望
 static bool read_and_check(int off, int base) {
-  for (int b = 0; b < NBANK; b++) top->rd_addr[b] = off;
+  for (int b = 0; b < NBANK; b++)
+    top->rd_addr[b] = off;
   tick();
   edge();
   bool ok = true;
@@ -75,7 +82,8 @@ int main(int argc, char **argv) {
   tick();
   edge(); // ← 又一拍写完 32 个
 
-  for (int b = 0; b < NBANK; b++) top->wr_en[b] = 0; // 停写
+  for (int b = 0; b < NBANK; b++)
+    top->wr_en[b] = 0; // 停写
 
   // ---- 阶段 3：只写 bank 7（本地地址 100），验证单个 wr_en ----
   top->wr_en[7] = 1;
@@ -87,7 +95,8 @@ int main(int argc, char **argv) {
 
   // ---- 阶段 4：每个 bank 读自己的本地地址 b+1，期望 0x1000+b ----
   bool ok4 = true;
-  for (int b = 0; b < NBANK; b++) top->rd_addr[b] = b + 1;
+  for (int b = 0; b < NBANK; b++)
+    top->rd_addr[b] = b + 1;
   tick();
   edge();
   for (int b = 0; b < NBANK; b++) {
@@ -104,7 +113,8 @@ int main(int argc, char **argv) {
 
   // ---- 阶段 5：每个 bank 读本地地址 b+65，期望 0x2000+b ----
   bool ok5 = true;
-  for (int b = 0; b < NBANK; b++) top->rd_addr[b] = b + 65;
+  for (int b = 0; b < NBANK; b++)
+    top->rd_addr[b] = b + 65;
   tick();
   edge();
   for (int b = 0; b < NBANK; b++) {
@@ -121,7 +131,8 @@ int main(int argc, char **argv) {
 
   // ---- 阶段 6：全部读本地地址 100，只有 bank 7 写过 ----
   bool ok6 = true;
-  for (int b = 0; b < NBANK; b++) top->rd_addr[b] = 100;
+  for (int b = 0; b < NBANK; b++)
+    top->rd_addr[b] = 100;
   tick();
   edge();
   for (int b = 0; b < NBANK; b++) {
@@ -138,7 +149,8 @@ int main(int argc, char **argv) {
 
   // ---- 阶段 7：读从没写过的本地地址 0，期望全 0 ----
   bool ok7 = read_and_check(0, -1);
-  if (!ok7) allPass = false;
+  if (!ok7)
+    allPass = false;
   std::printf("阶段 7：读【本地地址 0】（没写过）-> %s\n",
               ok7 ? "全 0，对" : "有错（见上）");
 

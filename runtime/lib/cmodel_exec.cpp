@@ -104,12 +104,12 @@ void execMteLoad(CModel &sim, const Instruction &inst) {
   if (toL0A) {
     uint32_t M = trans ? p.cols : p.rows;
     uint32_t K = trans ? p.rows : p.cols;
-    uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, 16));
-    uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, 16));
-    uint32_t totalBytes = M1 * K1 * 512u;
+    uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, CUBE_TILE));
+    uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, CUBE_TILE));
+    uint32_t totalBytes = M1 * K1 * L0_FRACTAL_FP16_BYTES;
     (void)sim.l0a(p.dstAddr, totalBytes);
-    for (uint32_t m = 0; m < M1 * 16u; ++m) {
-      for (uint32_t k = 0; k < K1 * 16u; ++k) {
+    for (uint32_t m = 0; m < M1 * CUBE_TILE; ++m) {
+      for (uint32_t k = 0; k < K1 * CUBE_TILE; ++k) {
         uint16_t val = 0u;
         if (m < M && k < K) {
           uint32_t sr = trans ? k : m;
@@ -120,15 +120,15 @@ void execMteLoad(CModel &sim, const Instruction &inst) {
         storeU16(sim.l0a(dstA, 2), val);
       }
     }
-  } else {
+  } else if (toL0B) {
     uint32_t K = trans ? p.cols : p.rows;
     uint32_t N = trans ? p.rows : p.cols;
-    uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, 16));
-    uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, 16));
-    uint32_t totalBytes = K1 * N1 * 512u;
+    uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, CUBE_TILE));
+    uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, CUBE_TILE));
+    uint32_t totalBytes = K1 * N1 * L0_FRACTAL_FP16_BYTES;
     (void)sim.l0b(p.dstAddr, totalBytes);
-    for (uint32_t k = 0; k < K1 * 16u; ++k) {
-      for (uint32_t n = 0; n < N1 * 16u; ++n) {
+    for (uint32_t k = 0; k < K1 * CUBE_TILE; ++k) {
+      for (uint32_t n = 0; n < N1 * CUBE_TILE; ++n) {
         uint16_t val = 0u;
         if (k < K && n < N) {
           uint32_t sr = trans ? n : k;
@@ -159,11 +159,11 @@ void execFixpipeStore(CModel &sim, const Instruction &inst) {
 
   uint32_t M = p.rows;
   uint32_t N = p.cols;
-  uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, 16));
-  uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, 16));
+  uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, CUBE_TILE));
+  uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, CUBE_TILE));
   ECLIPSE_ASSERT((p.srcAddr % 64u) == 0,
                  "FIXPIPE_STORE: srcAddr must be 64-byte aligned");
-  (void)sim.l0c(p.srcAddr, M1 * N1 * 1024u);
+  (void)sim.l0c(p.srcAddr, M1 * N1 * L0_FRACTAL_FP32_BYTES);
 
   for (uint32_t m = 0; m < M; ++m) {
     for (uint32_t n = 0; n < N; ++n) {
@@ -187,12 +187,12 @@ void execMatmul(CModel &sim, const Instruction &inst) {
                  "MATMUL: L0 alignment violated");
 
   uint32_t M = p.M, N = p.N, K = p.K;
-  uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, 16));
-  uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, 16));
-  uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, 16));
-  uint32_t aBytes = M1 * K1 * 512u;
-  uint32_t bBytes = K1 * N1 * 512u;
-  uint32_t cBytes = M1 * N1 * 1024u;
+  uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, CUBE_TILE));
+  uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, CUBE_TILE));
+  uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, CUBE_TILE));
+  uint32_t aBytes = M1 * K1 * L0_FRACTAL_FP16_BYTES;
+  uint32_t bBytes = K1 * N1 * L0_FRACTAL_FP16_BYTES;
+  uint32_t cBytes = M1 * N1 * L0_FRACTAL_FP32_BYTES;
   ECLIPSE_ASSERT(aBytes <= L0A_SIZE && bBytes <= L0B_SIZE && cBytes <= L0C_SIZE,
                  "MATMUL: padded tile exceeds 64 KiB L0 capacity");
   (void)sim.l0a(p.lhsAddr, aBytes);

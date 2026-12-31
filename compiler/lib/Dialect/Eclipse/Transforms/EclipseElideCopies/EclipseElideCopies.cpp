@@ -48,7 +48,8 @@ struct MemKey {
       return false;
     if (!valid || !o.valid || isWholeRoot || o.isWholeRoot)
       return true;
-    if (offsets.size() != o.offsets.size() || strides.size() != o.strides.size())
+    if (offsets.size() != o.offsets.size() ||
+        strides.size() != o.strides.size())
       return true;
     for (size_t i = 0; i < offsets.size(); ++i) {
       if (strides[i] != 1 || o.strides[i] != 1)
@@ -91,7 +92,8 @@ MemKey makeMemKey(Value v) {
     Value base = stripCasts(sub.getSource());
     // 只处理一层静态 subview，嵌套 subview 保守标为 invalid
     if (base.getDefiningOp<memref::SubViewOp>()) {
-      key.root = stripCasts(base.getDefiningOp<memref::SubViewOp>().getSource());
+      key.root =
+          stripCasts(base.getDefiningOp<memref::SubViewOp>().getSource());
       while (auto outer = key.root.getDefiningOp<memref::SubViewOp>())
         key.root = stripCasts(outer.getSource());
       key.valid = false;
@@ -177,8 +179,9 @@ public:
     });
 
     for (auto &m : matchList) {
-      // 消费方为 load 建的 SRAM tile 在 elide 后没用了；它自己的 dealloc 也要一起删，
-      // 否则 replaceAllUsesWith 会把 dealloc 改指向生产者的 buffer（同一块被 dealloc 两次）。
+      // 消费方为 load 建的 SRAM tile 在 elide 后没用了；它自己的 dealloc
+      // 也要一起删， 否则 replaceAllUsesWith 会把 dealloc 改指向生产者的
+      // buffer（同一块被 dealloc 两次）。
       SmallVector<memref::DeallocOp, 2> deadDeallocs;
       for (OpOperand &use : m.loadOp.getDst().getUses())
         if (auto d = dyn_cast<memref::DeallocOp>(use.getOwner()))
@@ -200,9 +203,10 @@ public:
         m.storeOp.erase();
     }
 
-    // elide 把消费者用的 load 换成生产者的 SRAM buffer，于是这些 buffer 的 dealloc
-    // 落在了最后一次使用之前。把 dealloc 挪到最后一次使用（所在的最外层 op）之后：
-    // 否则分配器只能保守地不回收，一堆"死不掉"的大 tile 会把 SRAM 吃光。
+    // elide 把消费者用的 load 换成生产者的 SRAM buffer，于是这些 buffer 的
+    // dealloc 落在了最后一次使用之前。把 dealloc 挪到最后一次使用（所在的最外层
+    // op）之后： 否则分配器只能保守地不回收，一堆"死不掉"的大 tile 会把 SRAM
+    // 吃光。
     SmallVector<memref::DeallocOp, 16> deallocs;
     module->walk([&](memref::DeallocOp d) { deallocs.push_back(d); });
     for (memref::DeallocOp dealloc : deallocs) {

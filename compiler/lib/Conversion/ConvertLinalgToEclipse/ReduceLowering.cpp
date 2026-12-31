@@ -73,12 +73,14 @@ LogicalResult lowerReduce(Operation *op, PatternRewriter &rewriter, Value src,
 }
 
 /// 2D 的归约本体：srcDDR/dstDDR 已经是 DDR 视图（[rows,cols] / [rows,1]）。
-LogicalResult lowerReduceDdr(Location loc, PatternRewriter &rewriter, Value srcDDR,
-                             Value dstDDR, ReduceKind kind) {
+LogicalResult lowerReduceDdr(Location loc, PatternRewriter &rewriter,
+                             Value srcDDR, Value dstDDR, ReduceKind kind) {
   auto srcType = mlir::cast<MemRefType>(srcDDR.getType());
   auto dstType = mlir::cast<MemRefType>(dstDDR.getType());
-  auto srcTileType = MemRefType::get(srcType.getShape(), srcType.getElementType());
-  auto dstTileType = MemRefType::get(dstType.getShape(), dstType.getElementType());
+  auto srcTileType =
+      MemRefType::get(srcType.getShape(), srcType.getElementType());
+  auto dstTileType =
+      MemRefType::get(dstType.getShape(), dstType.getElementType());
 
   Value srcSram = memref::AllocOp::create(rewriter, loc, srcTileType);
   Value dstSram = memref::AllocOp::create(rewriter, loc, dstTileType);
@@ -343,12 +345,12 @@ public:
 
     for (int64_t b = 0; b < batch; ++b) {
       Value bIdx = arith::ConstantIndexOp::create(rewriter, loc, b);
-      Value srcTile = makeDdrTile(rewriter, loc, srcDDR, bIdx,
-                                  rewriter.getIndexAttr(0),
-                                  rewriter.getIndexAttr(0), rows, cols);
-      Value dstTile = makeDdrTile(rewriter, loc, dstDDR, bIdx,
-                                  rewriter.getIndexAttr(0),
-                                  rewriter.getIndexAttr(0), rows, 1);
+      Value srcTile =
+          makeDdrTile(rewriter, loc, srcDDR, bIdx, rewriter.getIndexAttr(0),
+                      rewriter.getIndexAttr(0), rows, cols);
+      Value dstTile =
+          makeDdrTile(rewriter, loc, dstDDR, bIdx, rewriter.getIndexAttr(0),
+                      rewriter.getIndexAttr(0), rows, 1);
       if (failed(lowerReduceDdr(loc, rewriter, srcTile, dstTile, *kind)))
         return failure();
     }

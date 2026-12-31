@@ -1,8 +1,8 @@
 // R2.1 激励：单 bank（1R1W）+ 同步读
 //
 // 对应 rtl/sram.sv 的当前版本：
-//     读口  always_ff @(posedge clk) if (!rst_n) rdata <= 0; else rdata <= mem[raddr];
-//     写口  always_ff @(posedge clk) if (we) mem[waddr] <= wdata;
+//     读口  always_ff @(posedge clk) if (!rst_n) rdata <= 0; else rdata <=
+//     mem[raddr]; 写口  always_ff @(posedge clk) if (we) mem[waddr] <= wdata;
 //
 // 这一份同时覆盖两件事：
 //
@@ -29,8 +29,14 @@
 static Vsram *top;
 static VerilatedVcdC *vcd;
 
-static void tick() { top->clk = 0; top->eval(); } // 这一拍开始
-static void edge() { top->clk = 1; top->eval(); } // 上升沿：读写都在这时生效
+static void tick() {
+  top->clk = 0;
+  top->eval();
+} // 这一拍开始
+static void edge() {
+  top->clk = 1;
+  top->eval();
+} // 上升沿：读写都在这时生效
 
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
@@ -62,14 +68,16 @@ int main(int argc, char **argv) {
       {1, 5, 0x1111, 0, 0x0000}, // 上拍=复位   → rdata 被复位成 0
       {1, 6, 0x2222, 5, 0x0000}, // 上拍 raddr=0 → mem[0] 从没写过，是 0
       {0, 0, 0, 5, 0x1111},      // 上拍 raddr=5 → mem[5]
-      {0, 0, 0, 6, 0x1111},      // 上拍 raddr=5 → 还是 mem[5]   ← 地址 5 第二次被读
-      {0, 0, 0, 5, 0x2222},      // 上拍 raddr=6 → mem[6]
-      {0, 0, 0, 6, 0x1111},      // 上拍 raddr=5 → mem[5]
+      {0, 0, 0, 6, 0x1111}, // 上拍 raddr=5 → 还是 mem[5]   ← 地址 5 第二次被读
+      {0, 0, 0, 5, 0x2222}, // 上拍 raddr=6 → mem[6]
+      {0, 0, 0, 6, 0x1111}, // 上拍 raddr=5 → mem[5]
   };
 
   bool allPass = true;
-  std::printf(" t | we waddr wdata  | raddr | 上拍raddr | rdata  | 期望   | 判定\n");
-  std::printf("---+-----------------+-------+-----------+--------+--------+--------\n");
+  std::printf(
+      " t | we waddr wdata  | raddr | 上拍raddr | rdata  | 期望   | 判定\n");
+  std::printf(
+      "---+-----------------+-------+-----------+--------+--------+--------\n");
 
   for (int t = 0; t < 6; t++) {
     top->we = stim[t].we;
@@ -82,7 +90,8 @@ int main(int argc, char **argv) {
 
     int got = (int)top->rdata;
     bool ok = (got == stim[t].expect);
-    if (!ok) allPass = false;
+    if (!ok)
+      allPass = false;
 
     std::printf(
         " %d |  %d   %3d  0x%04x |  %3d  |    %3d    | 0x%04x | 0x%04x | %s\n",

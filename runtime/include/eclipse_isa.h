@@ -20,6 +20,8 @@ constexpr uint32_t L0C_BASE = 0x100A0000; // 64 KiB (fp32 accumulator)
 constexpr uint32_t L0C_SIZE = 0x00010000;
 
 // Hardware geometry & bus constants
+// UB和L0C
+// 4Byte为了存放fp32,UBbank较大的原因是不同引擎，访问bank不一致，就能并行
 constexpr uint32_t UB_NUM_BANKS = 32;
 constexpr uint32_t UB_BANK_BYTES = 4;
 constexpr uint32_t L0A_NUM_BANKS = 16;
@@ -29,14 +31,17 @@ constexpr uint32_t L0B_BANK_BYTES = 2;
 constexpr uint32_t L0C_NUM_BANKS = 16;
 constexpr uint32_t L0C_BANK_BYTES = 4;
 
-constexpr uint32_t DMA_ALIGN_BYTES = 16;
-constexpr uint32_t DMA_BURST_BYTES = 16;
-constexpr uint32_t DDR_BUS_BYTES = 32;
-constexpr uint32_t CUBE_TILE = 16;
-constexpr uint32_t NUM_BASE_REGS = 8;
-constexpr uint32_t NUM_EVENTS = 8;
-constexpr uint32_t QUEUE_DEPTH = 4;
-constexpr uint32_t INSN_BYTES = 32;
+constexpr uint32_t DMA_ALIGN_BYTES = 16; // DMA地址对齐
+constexpr uint32_t DMA_BURST_BYTES = 16; // DMA突发单位
+constexpr uint32_t DDR_BUS_BYTES = 32;   // DDR物理数据总线宽度，即两次突发
+constexpr uint32_t CUBE_TILE = 16;       // Cube单元宽度
+constexpr uint32_t L0_FRACTAL_FP16_BYTES = CUBE_TILE * CUBE_TILE * 2;
+constexpr uint32_t L0_FRACTAL_FP32_BYTES = CUBE_TILE * CUBE_TILE * 4;
+constexpr uint32_t NUM_BASE_REGS =
+    8; // 用来存放形同指令，不同地址的寄存器，比如decode/layer
+constexpr uint32_t NUM_EVENTS = 8;  // 信号灯数量
+constexpr uint32_t QUEUE_DEPTH = 4; // 队列深度：DMA_Q、MTE_Q、CUBE_Q、VEC_Q
+constexpr uint32_t INSN_BYTES = 32; // 指令长度
 
 // ============================================================================
 // DDR static partitions (2 GiB: 0x40000000 .. 0xC0000000)
@@ -135,6 +140,7 @@ enum class OpCode : uint32_t {
 // ============================================================================
 // Instruction flags bit layout (+0x04, uint32_t)
 // ============================================================================
+// 寄存器bit定义
 constexpr uint32_t FLAGS_SRC_DTYPE_SHIFT = 0u;
 constexpr uint32_t FLAGS_SRC_DTYPE_MASK = 0x3u << FLAGS_SRC_DTYPE_SHIFT;
 constexpr uint32_t FLAGS_DST_DTYPE_SHIFT = 2u;
@@ -192,10 +198,10 @@ struct RawPayload {
 };
 
 struct DmaPayload {
-  uint32_t localAddr;
-  uint32_t ddrAddr;
-  uint32_t rows;
-  uint32_t rowBytes;
+  uint32_t localAddr; // L0/UB地址
+  uint32_t ddrAddr;   // DDR源地址
+  uint32_t rows;      // 行数
+  uint32_t rowBytes;  // 每行的byte数，DMA只需要确认要搬运的Byte就好
   uint32_t srcStride;
   uint32_t dstStride;
 };
@@ -205,8 +211,8 @@ struct MteLoadPayload {
   uint32_t srcAddr;
   uint32_t rows;
   uint32_t cols;
-  uint32_t srcStride;
-  uint32_t reserved;
+  uint32_t srcStride; // srcStride为0, 默认是紧密排布
+  uint32_t reserved;  // L0必定为块状，无需stride
 };
 
 struct FixpipePayload {

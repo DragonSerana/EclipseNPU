@@ -27,7 +27,8 @@ int main(int argc, char **argv) {
     top->eval();
     vcd->dump(t * 2 + 1);
 
-    if (t == 2) top->rst_n = 1;
+    if (t == 2)
+      top->rst_n = 1;
     std::printf("cycle %2d  cnt=%3d\n", t, (int)top->cnt);
   }
 
