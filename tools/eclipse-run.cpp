@@ -2,7 +2,7 @@
 // 用法:
 //   eclipse-run <input.easm> <out.raw> [in.raw ...]
 //               [--load <ddr>:<path> ...] [--dump <ddr>:<bytes>:<path> ...]
-//               [--base <id>=<val> ...] [--no-overlap] [--sfu=lut] [--perf]
+//               [--base <id>=<val> ...] [--no-overlap] [--vu=lut] [--perf]
 
 #include "easm_loader.h"
 #include "simulator.h"
@@ -103,10 +103,9 @@ bool writeAllBytes(const std::string &path, const void *data, size_t size) {
 int main(int argc, char **argv) {
   if (argc < 3) {
     std::fprintf(
-        stderr,
-        "usage: eclipse-run <input.easm> <out.raw> [in.raw ...] "
-        "[--load <ddr>:<path> ...] [--dump <ddr>:<bytes>:<path> ...] "
-        "[--base <id>=<val> ...] [--no-overlap] [--sfu=lut] [--perf]\n");
+        stderr, "usage: eclipse-run <input.easm> <out.raw> [in.raw ...] "
+                "[--load <ddr>:<path> ...] [--dump <ddr>:<bytes>:<path> ...] "
+                "[--base <id>=<val> ...] [--no-overlap] [--vu=lut] [--perf]\n");
     return 2;
   }
 
@@ -145,8 +144,8 @@ int main(int argc, char **argv) {
       bases.push_back(spec);
     } else if (std::strcmp(argv[i], "--no-overlap") == 0) {
       cfg.noOverlap = 1u;
-    } else if (std::strcmp(argv[i], "--sfu=lut") == 0) {
-      cfg.sfuLut = 1u;
+    } else if (std::strcmp(argv[i], "--vu=lut") == 0) {
+      cfg.vuLut = 1u;
     } else if (std::strcmp(argv[i], "--perf") == 0) {
       printPerf = true;
     } else {

@@ -2,7 +2,7 @@
 
 > 生成阶段：阶段 2.7（ISA v0.3 + 纯净 `UB → MTE → L0 → Cube → L0C → Fixpipe → UB` 单通路 + 保守 `SYNC` 基础迁移）。
 > 模拟器：`build/bin/eclipse-run-o3`（事件驱动架构时序模型，含 32B 取指/256B I-Buffer、4 引擎队列、DDR 32B/拍半双工 / 40R20W / 16 在飞 / 16B 突发、UB 32-bank 3 端口仲裁）。
-> 对比维度：默认并发 vs `--no-overlap` 串行对照、精确数学 vs `--sfu=lut`（64 项 ROM LUT + 1 次牛顿）。
+> 对比维度：默认并发 vs `--no-overlap` 串行对照、精确数学 vs `--vu=lut`（64 项 ROM LUT + 1 次牛顿）。
 
 ## 1. 全量验证汇总
 
@@ -17,7 +17,7 @@
 | `check-layer` | **ALL PASS** | 拆分两 kernel 单层 prefill + decode1/2（KV 逐位一致） |
 | `check-layer-fused` | **ALL PASS** | 融合单层 prefill + decode1/2（KV 逐位一致，0 hazard） |
 
-## 2. `--sfu=lut` 精度复核（vs 精确参考）
+## 2. `--vu=lut` 精度复核（vs 精确参考）
 
 | Case | 指标 | 结果 |
 | --- | --- | --- |

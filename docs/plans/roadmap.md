@@ -49,9 +49,9 @@ python3 tools/layer_fused_check.py  # Qwen 单层融合 PASS
    - 已搭建 `scripts/yosys_check.sh` 与 `rtl/CMakeLists.txt` 的 `check-rtl` 目标（`test_ddr_model` + Verilator lint + Yosys 0.52 全 PASS）。
 4. **2.4 重写干净 CModel 功能层（`cmodel_exec.cpp`）（已完成）**：
    - 已移除旧 `UB` 直连 `Cube`、旧 `descPtr` 和 `SILU`；升级为 `UB + L0A/L0B/L0C + base[0..7] + e0..e7`；
-   - 已实现全部 20 条指令纯功能语义（16×16 分形重排/转置、`MATMUL` 预加载旧 `L0C` 累加、`FIXPIPE_STORE` fp16/fp32 与 bias/ReLU、`VU` fp16/fp32 + `CAST` + `IMM` + `--sfu=lut` 64 项分段线性 + 1 次牛顿）。
+   - 已实现全部 20 条指令纯功能语义（16×16 分形重排/转置、`MATMUL` 预加载旧 `L0C` 累加、`FIXPIPE_STORE` fp16/fp32 与 bias/ReLU、`VU` fp16/fp32 + `CAST` + `IMM` + `--vu=lut` 64 项分段线性 + 1 次牛顿）。
 5. **2.5 重写事件驱动时序层 + 重构 `eclipse-run` + 升级 `hazard_check.py`（已完成）**：
-   - 已删除旧 `11536` 串行公式，实现事件驱动架构时序层，输出全部 12 项 `perf_*` 与 `--no-overlap` / `--sfu=lut` / `--perf` 开关，并配齐 `check-sim` 单测；
+   - 已删除旧 `11536` 串行公式，实现事件驱动架构时序层，输出全部 12 项 `perf_*` 与 `--no-overlap` / `--vu=lut` / `--perf` 开关，并配齐 `check-sim` 单测；
    - 已重构 `tools/eclipse-run.cpp` 接入 `easm_loader`；升级 `tools/hazard_check.py` 支持 `UB/L0A/L0B/L0C/DDR`、`rowBytes`、`IMM`、`CAST` 与事件偏序检查。
 6. **2.6 编译器基础迁移到 v0.3（先用保守 `SYNC` 保通）（已完成）**：
    - `EclipseDialect` 已升级为 `0=UB, 1=DDR, 2=L0A, 3=L0B, 4=L0C` 与 `eclipse.buf`（`mte_load / fixpipe_store / cast / set_event / wait_event`，原 `act` 拆分为 `relu / exp / rsqrt / rcp` 并移除 `SILU`）；

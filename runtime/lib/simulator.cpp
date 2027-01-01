@@ -51,12 +51,12 @@ struct UbWindow {
 } // namespace
 
 Simulator::Simulator(const SimConfig &cfg) : cfg_(cfg) {
-  cmodel_.setSfuLutMode(cfg.sfuLut != 0u);
+  cmodel_.setVuLutMode(cfg.vuLut != 0u);
 }
 
 void Simulator::setConfig(const SimConfig &cfg) {
   cfg_ = cfg;
-  cmodel_.setSfuLutMode(cfg.sfuLut != 0u);
+  cmodel_.setVuLutMode(cfg.vuLut != 0u);
 }
 
 void Simulator::setBaseReg(uint32_t id, uint32_t value) {
@@ -86,10 +86,11 @@ void Simulator::run() {
   std::array<uint64_t, NUM_EVENTS> eventReady{};
   std::array<uint8_t, NUM_EVENTS> eventPending{};
 
+  // 这里前端指的是取指令，而后端则是实际进行计算
   uint64_t frontendCycle = 0;
   uint64_t ddrBusFree = 0;
   uint64_t serialEnd = 0;
-  // 256B I-Buffer 可放 8 条 32B 指令；首条取指付出 DDR 读延迟 40 拍
+  // 一次从DDR取8条指令到I-Buffer；首条取指付出 DDR 读延迟 40 拍，用来减少DDR取指令延迟
   constexpr uint64_t kIFetchLat = 40;
   constexpr uint64_t kIBufInsns = 8;
   uint64_t ibufRemaining = 0;

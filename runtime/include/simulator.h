@@ -28,7 +28,7 @@ struct PerfCounters {
 
 struct SimConfig {
   uint32_t noOverlap = 0; // 1 = 串行对照（--no-overlap）
-  uint32_t sfuLut = 0;    // 1 = 64 项 LUT 近似（--sfu=lut）
+  uint32_t vuLut = 0;     // 1 = 64 项 LUT 近似（--vu=lut）
 };
 
 struct OpTiming {

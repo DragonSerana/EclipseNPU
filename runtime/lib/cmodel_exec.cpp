@@ -84,7 +84,7 @@ void execDmaStore(CModel &sim, const Instruction &inst) {
   for (uint32_t r = 0; r < p.rows; ++r) {
     uint32_t src = p.localAddr + r * p.srcStride;
     uint32_t dst = ddrAddr + r * p.dstStride;
-    sim.writeDDR(dst, sim.ub(src, p.rowBytes), p.rowBytes);
+    sim.writeDDR(dst, sim.ubPtr(src, p.rowBytes), p.rowBytes);
   }
 }
 
@@ -107,17 +107,18 @@ void execMteLoad(CModel &sim, const Instruction &inst) {
     uint32_t M1 = static_cast<uint32_t>(ceilDiv(M, CUBE_TILE));
     uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, CUBE_TILE));
     uint32_t totalBytes = M1 * K1 * L0_FRACTAL_FP16_BYTES;
-    (void)sim.l0a(p.dstAddr, totalBytes);
+    sim.checkL0ARange(p.dstAddr, totalBytes);
     for (uint32_t m = 0; m < M1 * CUBE_TILE; ++m) {
       for (uint32_t k = 0; k < K1 * CUBE_TILE; ++k) {
         uint16_t val = 0u;
         if (m < M && k < K) {
-          uint32_t sr = trans ? k : m;
-          uint32_t sc = trans ? m : k;
-          val = loadU16(sim.ub(srcBase + sr * srcStride + sc * 2u, 2));
+          uint32_t srcRow = trans ? k : m;
+          uint32_t srcCol = trans ? m : k;
+          val =
+              loadU16(sim.ubPtr(srcBase + srcRow * srcStride + srcCol * 2u, 2));
         }
         uint32_t dstA = fractalAddrL0A(p.dstAddr, m, k, K1);
-        storeU16(sim.l0a(dstA, 2), val);
+        storeU16(sim.l0aPtr(dstA, 2), val);
       }
     }
   } else if (toL0B) {
@@ -126,17 +127,18 @@ void execMteLoad(CModel &sim, const Instruction &inst) {
     uint32_t K1 = static_cast<uint32_t>(ceilDiv(K, CUBE_TILE));
     uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, CUBE_TILE));
     uint32_t totalBytes = K1 * N1 * L0_FRACTAL_FP16_BYTES;
-    (void)sim.l0b(p.dstAddr, totalBytes);
+    sim.checkL0BRange(p.dstAddr, totalBytes);
     for (uint32_t k = 0; k < K1 * CUBE_TILE; ++k) {
       for (uint32_t n = 0; n < N1 * CUBE_TILE; ++n) {
         uint16_t val = 0u;
         if (k < K && n < N) {
-          uint32_t sr = trans ? n : k;
-          uint32_t sc = trans ? k : n;
-          val = loadU16(sim.ub(srcBase + sr * srcStride + sc * 2u, 2));
+          uint32_t srcRow = trans ? n : k;
+          uint32_t srcCol = trans ? k : n;
+          val =
+              loadU16(sim.ubPtr(srcBase + srcRow * srcStride + srcCol * 2u, 2));
         }
         uint32_t dstB = fractalAddrL0B(p.dstAddr, k, n, N1);
-        storeU16(sim.l0b(dstB, 2), val);
+        storeU16(sim.l0bPtr(dstB, 2), val);
       }
     }
   }
@@ -163,11 +165,12 @@ void execFixpipeStore(CModel &sim, const Instruction &inst) {
   uint32_t N1 = static_cast<uint32_t>(ceilDiv(N, CUBE_TILE));
   ECLIPSE_ASSERT((p.srcAddr % 64u) == 0,
                  "FIXPIPE_STORE: srcAddr must be 64-byte aligned");
-  (void)sim.l0c(p.srcAddr, M1 * N1 * L0_FRACTAL_FP32_BYTES);
+  sim.checkL0CRange(p.srcAddr, M1 * N1 * L0_FRACTAL_FP32_BYTES);
 
   for (uint32_t m = 0; m < M; ++m) {
     for (uint32_t n = 0; n < N; ++n) {
-      float v = loadF32(sim.l0c(fractalAddrL0C(p.srcAddr, m, n, N1), 4));
+      // L0C不是只有16*16这么大，因此需要传入N1,即元素所属的大块
+      float v = loadF32(sim.l0cPtr(fractalAddrL0C(p.srcAddr, m, n, N1), 4));
       if (biasEn)
         v += sim.readUBElem(p.biasAddr + n * biasElemBytes, biasDt);
       if (reluEn && !std::isnan(v))
@@ -195,22 +198,24 @@ void execMatmul(CModel &sim, const Instruction &inst) {
   uint32_t cBytes = M1 * N1 * L0_FRACTAL_FP32_BYTES;
   ECLIPSE_ASSERT(aBytes <= L0A_SIZE && bBytes <= L0B_SIZE && cBytes <= L0C_SIZE,
                  "MATMUL: padded tile exceeds 64 KiB L0 capacity");
-  (void)sim.l0a(p.lhsAddr, aBytes);
-  (void)sim.l0b(p.rhsAddr, bBytes);
-  (void)sim.l0c(p.dstAddr, cBytes);
+  sim.checkL0ARange(p.lhsAddr, aBytes);
+  sim.checkL0BRange(p.rhsAddr, bBytes);
+  sim.checkL0CRange(p.dstAddr, cBytes);
 
   bool accMode = (inst.flags & MM_ACCUMULATE) != 0u;
   for (uint32_t m = 0; m < M; ++m) {
     for (uint32_t n = 0; n < N; ++n) {
       uint32_t cAddr = fractalAddrL0C(p.dstAddr, m, n, N1);
       // Preload existing L0C fp32 value before accumulating k = 0..K-1
-      float acc = accMode ? loadF32(sim.l0c(cAddr, 4)) : 0.0f;
+      float acc = accMode ? loadF32(sim.l0cPtr(cAddr, 4)) : 0.0f;
       for (uint32_t k = 0; k < K; ++k) {
-        uint16_t ha = loadU16(sim.l0a(fractalAddrL0A(p.lhsAddr, m, k, K1), 2));
-        uint16_t hb = loadU16(sim.l0b(fractalAddrL0B(p.rhsAddr, k, n, N1), 2));
+        uint16_t ha =
+            loadU16(sim.l0aPtr(fractalAddrL0A(p.lhsAddr, m, k, K1), 2));
+        uint16_t hb =
+            loadU16(sim.l0bPtr(fractalAddrL0B(p.rhsAddr, k, n, N1), 2));
         acc += fp16ToFp32(ha) * fp16ToFp32(hb);
       }
-      storeF32(sim.l0c(cAddr, 4), acc);
+      storeF32(sim.l0cPtr(cAddr, 4), acc);
     }
   }
 }
@@ -255,7 +260,7 @@ void execElementwise(CModel &sim, const Instruction &inst, OpCode op) {
     }
   }
 
-  bool useLut = sim.sfuLutMode();
+  bool useLut = sim.vuLutMode();
   for (uint32_t r = 0; r < rows; ++r) {
     for (uint32_t c = 0; c < cols; ++c) {
       uint32_t idx = r * cols + c;
@@ -297,7 +302,7 @@ void execUnary(CModel &sim, const Instruction &inst, OpCode op) {
   ECLIPSE_ASSERT(getDstDType(inst.flags) == dt,
                  "UNARY: src and dst dtype must match");
   uint32_t elemBytes = dtypeBytes(dt);
-  bool useLut = sim.sfuLutMode();
+  bool useLut = sim.vuLutMode();
   for (uint32_t i = 0; i < p.n; ++i) {
     float x = sim.readUBElem(p.srcAddr + i * elemBytes, dt);
     float y = 0.0f;
@@ -371,7 +376,7 @@ void execReduce(CModel &sim, const Instruction &inst) {
             best, ValueIndex{sim.readUBElem(row + c * srcElemBytes, srcDt), c});
       }
       sim.writeUBElem(p.dstAddr + r * dstElemBytes, dstDt, best.value);
-      storeU32(sim.ub(p.idxAddr + r * 4u, 4), best.index);
+      storeU32(sim.ubPtr(p.idxAddr + r * 4u, 4), best.index);
     }
     break;
   default:

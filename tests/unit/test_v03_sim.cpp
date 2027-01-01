@@ -27,7 +27,7 @@ void fail(const char *msg, int line) {
     }                                                                          \
   } while (0)
 
-void testSfuLutContracts() {
+void testVuLutContracts() {
   // fp16 normal domain: EXP <= 1 ulp, RSQRT == 0 ulp, RCP <= 1 ulp
   int expMaxUlp = 0, rsqrtMaxUlp = 0, rcpMaxUlp = 0;
   auto orderedKey = [](uint16_t b) -> int64_t {
@@ -216,7 +216,7 @@ void testBaseRegAndSiluPipeline() {
   CHECK(parseEasmString(prog, insns, err));
 
   SimConfig cfg{};
-  cfg.sfuLut = 1;
+  cfg.vuLut = 1;
   Simulator sim(cfg);
   sim.setBaseReg(0, 0x1234); // must remain 0
   CHECK(sim.baseReg(0) == 0u);
@@ -273,7 +273,7 @@ void testReduceArgmaxAndTranspose() {
 } // namespace
 
 int main() {
-  testSfuLutContracts();
+  testVuLutContracts();
   testMatmulFixpipeAndOverlap();
   testBaseRegAndSiluPipeline();
   testReduceArgmaxAndTranspose();

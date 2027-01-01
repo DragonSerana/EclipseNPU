@@ -385,11 +385,11 @@ KV cache 行仍逐位一致、旧行不变。
 
 ### 3. `SFU`（`EXP / RSQRT / RCP`）、`ELEMENTWISE_DIV` 与编译器拼接 `SILU`
 - **`RCP`（倒数）**：采用与 `RSQRT` 同风格的「64 项 ROM 分段线性 LUT + 1 次牛顿迭代」；`±0` 得 `±inf`，`±inf` 得 `±0`，NaN 传播。
-- **`--sfu=lut` 在 `fp16` vs `fp32` 模式下的精度口径**（避免在 fp32 模式下误用 fp32 的 1 ulp 断言）：
+- **`--vu=lut` 在 `fp16` vs `fp32` 模式下的精度口径**（避免在 fp32 模式下误用 fp32 的 1 ulp 断言）：
   - **`fp16` 模式**：相对 fp64 真值舍入到 fp16 的正规域误差满足 **≤ 1 个 fp16 ulp**（实测 `EXP ≤ 1 ulp`、`RSQRT = 0 ulp`、`RCP ≤ 1 ulp`）；
   - **`fp32` 模式**：64 项分段线性 LUT 的插值相对误差底噪固定在硬件查表精度上，不按 fp32 ulp 考核，改按正规域相对误差验收：
     - `EXP`（纯 64 项线性插值）：相对误差 **`≤ 2^-15`**（≈ `3.1e-5`，实测约 `1.5e-5`，远严于 fp16 的 1 ulp `2^-10`）；
     - `RSQRT / RCP`（64 项线性插值 + 1 次牛顿）：相对误差 **`≤ 2^-20`**（≈ `9.5e-7`，实测约 `1.2e-7`）；
   - 特殊值（`±0 / ±inf / NaN`）在两种模式下均须与 IEEE 754 逐项一致。
-- **`ELEMENTWISE_DIV`**：硬件复用 `SFU RCP` 算出 `1 / rhs` 后再与 `lhs` 做 fp32 乘法，写回按 `dtype` 舍入；CModel 默认精确参考，`--sfu=lut` 开关开启与 RTL 一致的 LUT 近似路径。
+- **`ELEMENTWISE_DIV`**：硬件复用 `SFU RCP` 算出 `1 / rhs` 后再与 `lhs` 做 fp32 乘法，写回按 `dtype` 舍入；CModel 默认精确参考，`--vu=lut` 开关开启与 RTL 一致的 LUT 近似路径。
 - **`SILU` 移除硬件指令**：`SILU(x) = x / (1 + exp(-x))` 由编译器用 `VU` 原语（`MUL(imm=-1.0)` → `EXP` → `ADD(imm=1.0)` → `DIV`）在 `UB` 内拼接，不单独设硬件精度表，端到端仍需满足既有 `accuracy_check` 容差（阶段 4 可切换至 `UB` fp32 混合精度进一步压低误差）。

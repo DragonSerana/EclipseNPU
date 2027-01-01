@@ -158,6 +158,7 @@ constexpr uint32_t MTE_TRANSPOSE_16X16 = 1u << 8;
 constexpr uint32_t FIXPIPE_BIAS_EN = 1u << 8;
 constexpr uint32_t FIXPIPE_RELU_EN = 1u << 9;
 constexpr uint32_t FIXPIPE_BIAS_FP32 = 1u << 10;
+// rhs立即数标志，表示rhsOrImm是rhs的地址，还是浮点立即数
 constexpr uint32_t EWISE_IMM_EN = 1u << 8;
 
 constexpr uint32_t packFlags(DType srcDType, DType dstDType = DType::FP16,

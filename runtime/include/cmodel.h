@@ -29,6 +29,7 @@ inline uint32_t fractalAddrL0B(uint32_t base, uint32_t k, uint32_t n,
   return base + 2u * (((k1 * N1 + n1) * 16u + k0) * 16u + n0);
 }
 
+// 通过N1知道大块的数量，进而知道行的stride
 inline uint32_t fractalAddrL0C(uint32_t base, uint32_t m, uint32_t n,
                                uint32_t N1) {
   uint32_t m1 = m >> 4, m0 = m & 15u;
@@ -46,15 +47,15 @@ private:
   std::vector<uint8_t> l0c_;
   std::array<uint32_t, NUM_BASE_REGS> baseRegs_{};
   std::array<uint8_t, NUM_EVENTS> events_{};
-  uint32_t sfuLutMode_ = 0u;
+  uint32_t vuLutMode_ = 0u;
   uint32_t halted_ = 0u;
 
 public:
   CModel();
 
   void resetState();
-  void setSfuLutMode(bool enabled);
-  bool sfuLutMode() const { return sfuLutMode_ != 0u; }
+  void setVuLutMode(bool enabled);
+  bool vuLutMode() const { return vuLutMode_ != 0u; }
 
   /// Host 写基址寄存器（base[0] 硬连线恒为 0，写入忽略）
   void setBaseReg(uint32_t id, uint32_t value);
@@ -75,14 +76,19 @@ public:
   void writeDDR(uint32_t addr, const void *src, size_t len);
 
   // 片上存储字节指针（越界断言）
-  uint8_t *ub(uint32_t addr, size_t len = 1);
-  const uint8_t *ub(uint32_t addr, size_t len = 1) const;
-  uint8_t *l0a(uint32_t addr, size_t len = 1);
-  const uint8_t *l0a(uint32_t addr, size_t len = 1) const;
-  uint8_t *l0b(uint32_t addr, size_t len = 1);
-  const uint8_t *l0b(uint32_t addr, size_t len = 1) const;
-  uint8_t *l0c(uint32_t addr, size_t len = 1);
-  const uint8_t *l0c(uint32_t addr, size_t len = 1) const;
+  uint8_t *ubPtr(uint32_t addr, size_t len = 1);
+  const uint8_t *ubPtr(uint32_t addr, size_t len = 1) const;
+  uint8_t *l0aPtr(uint32_t addr, size_t len = 1);
+  const uint8_t *l0aPtr(uint32_t addr, size_t len = 1) const;
+  uint8_t *l0bPtr(uint32_t addr, size_t len = 1);
+  const uint8_t *l0bPtr(uint32_t addr, size_t len = 1) const;
+  uint8_t *l0cPtr(uint32_t addr, size_t len = 1);
+  const uint8_t *l0cPtr(uint32_t addr, size_t len = 1) const;
+
+  // 片上存储范围越界检查（仅校验，不返回指针）
+  void checkL0ARange(uint32_t addr, size_t len) const;
+  void checkL0BRange(uint32_t addr, size_t len) const;
+  void checkL0CRange(uint32_t addr, size_t len) const;
 
   /// 根据 localAddr 自动分派到 UB / L0A / L0B（供 DMA_LOAD）
   uint8_t *localWritePtr(uint32_t addr, size_t len);
@@ -91,7 +97,7 @@ public:
   float readUBElem(uint32_t addr, DType dt) const;
   void writeUBElem(uint32_t addr, DType dt, float v);
 
-  // SFU 64-entry LUT 近似原语（供 --sfu=lut 与单测复用）
+  // VU 64-entry LUT 近似原语（供 --vu=lut 与单测复用）
   static float expLut(float x);
   static float rsqrtLut(float x);
   static float rcpLut(float x);
